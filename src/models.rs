@@ -50,6 +50,16 @@ pub struct MemorySearchResult {
     pub similarity: f64,
 }
 
+/// 字面检索命中（search_text）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TextHit {
+    pub memory: Memory,
+    /// 命中次数（正文 + 摘要，大小写不敏感）
+    pub match_count: usize,
+    /// 命中位置前后各 60 字符的片段
+    pub snippet: String,
+}
+
 /// 命名空间
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Namespace {

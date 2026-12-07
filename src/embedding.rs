@@ -103,6 +103,18 @@ impl EmbeddingClient {
         }
     }
 
+    pub fn provider_name(&self) -> &'static str {
+        self.protocol.space_prefix()
+    }
+
+    pub fn model_name(&self) -> &str {
+        &self.model
+    }
+
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
     /// 批量嵌入，返回顺序与输入一致（按协议分支，默认 30s 超时）
     pub async fn embed(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
         self.embed_with_timeout(texts, EMBED_TIMEOUT).await
@@ -204,14 +216,25 @@ impl EmbeddingClient {
             }
         }
         let req = builder.body(Full::new(Bytes::from(body.unwrap_or_default())))?;
-        let resp = tokio::time::timeout(timeout, self.http.request(req))
+        // 超时必须覆盖「拿到响应头 + 读完 body」全过程：
+        // 只包 request() 的话，对端先回头再慢吞吞吐 body 时会无限悬挂。
+        let exchange = async {
+            let resp = self.http.request(req).await?;
+            let status = resp.status();
+            let bytes = http_body_util::BodyExt::collect(resp.into_body())
+                .await
+                .with_context(|| format!("读取 embedding 响应失败: {url}"))?
+                .to_bytes();
+            Ok::<_, anyhow::Error>((status, bytes))
+        };
+        let (status, bytes) = tokio::time::timeout(timeout, exchange)
             .await
-            .map_err(|_| anyhow!("embedding 请求超时: {url}"))??;
-        let status = resp.status();
-        let bytes = http_body_util::BodyExt::collect(resp.into_body())
-            .await
-            .with_context(|| format!("读取 embedding 响应失败: {url}"))?
-            .to_bytes();
+            .map_err(|_| {
+                anyhow!(
+                    "embedding 请求超时({}ms): {url}",
+                    timeout.as_millis()
+                )
+            })??;
         let text = String::from_utf8_lossy(&bytes).to_string();
         if !status.is_success() {
             return Err(anyhow!("HTTP {status} from {url}: {}", truncate(&text, 300)));

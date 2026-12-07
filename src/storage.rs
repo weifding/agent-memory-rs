@@ -5,12 +5,26 @@ use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
-use crate::models::{Memory, MemorySearchResult, MemoryStats, Namespace};
+use crate::models::{Memory, MemorySearchResult, MemoryStats, Namespace, TextHit};
+
+/// 检索快照有效期：过期后重新从 SQLite 加载，兼顾外部进程直写数据库的可见性
+const SNAPSHOT_TTL: Duration = Duration::from_secs(300);
+
+/// 全量「记忆 + 向量」快照。语义检索全在内存里算，避免每次查询都读十几 MB BLOB；
+/// 102 那种整机 I/O 抖动时也不会再把检索拖成分钟级。
+struct SearchSnapshot {
+    loaded_at: Instant,
+    rows: Vec<(Memory, Vec<f32>)>,
+}
 
 pub struct SQLiteStorage {
     conn: Mutex<Connection>,
+    /// 独立连接跑 WAL checkpoint，避免周期性落盘和读请求抢同一把锁
+    ckpt_conn: Mutex<Connection>,
     embedding_dim: usize,
+    snapshot: Mutex<Option<SearchSnapshot>>,
 }
 
 impl SQLiteStorage {
@@ -22,13 +36,27 @@ impl SQLiteStorage {
             .with_context(|| format!("Failed to open SQLite: {:?}", db_path))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
+        conn.pragma_update(None, "busy_timeout", 5000i64)?;
+
+        let ckpt_conn = Connection::open(db_path)
+            .with_context(|| format!("Failed to open SQLite (checkpoint): {:?}", db_path))?;
+        ckpt_conn.pragma_update(None, "busy_timeout", 5000i64)?;
 
         let storage = Self {
             conn: Mutex::new(conn),
+            ckpt_conn: Mutex::new(ckpt_conn),
             embedding_dim,
+            snapshot: Mutex::new(None),
         };
         storage.init_schema()?;
         Ok(storage)
+    }
+
+    /// 写入/更新/删除后作废检索快照，下次检索重新加载
+    fn invalidate_snapshot(&self) {
+        if let Ok(mut g) = self.snapshot.lock() {
+            *g = None;
+        }
     }
 
     fn init_schema(&self) -> Result<()> {
@@ -123,6 +151,8 @@ impl SQLiteStorage {
         }
 
         tx.commit()?;
+        drop(conn);
+        self.invalidate_snapshot();
         Ok(memory.id.clone())
     }
 
@@ -147,17 +177,20 @@ impl SQLiteStorage {
         let affected = tx.execute("DELETE FROM memories WHERE id = ?", params![id])?;
         tx.execute("DELETE FROM memory_vectors WHERE id = ?", params![id])?;
 
-        if affected > 0 {
+        let deleted = affected > 0;
+        if deleted {
             let now = chrono::Utc::now().to_rfc3339();
             tx.execute(
                 "INSERT OR REPLACE INTO tombstones (id, namespace, deleted_at) VALUES (?, ?, ?)",
                 params![id, namespace.unwrap_or_else(|| "default".to_string()), now],
             )?;
-            tx.commit()?;
-            return Ok(true);
         }
         tx.commit()?;
-        Ok(false)
+        drop(conn);
+        if deleted {
+            self.invalidate_snapshot();
+        }
+        Ok(deleted)
     }
 
     /// 更新记忆（可选字段），content 变化时需传入 new_embedding 同步更新向量
@@ -178,6 +211,7 @@ impl SQLiteStorage {
             )
             .optional()?;
         if exists.is_none() {
+            drop(conn);
             return Ok(None);
         }
 
@@ -214,6 +248,7 @@ impl SQLiteStorage {
             )?;
         }
         drop(conn);
+        self.invalidate_snapshot();
 
         self.get(memory_id)
     }
@@ -273,47 +308,35 @@ impl SQLiteStorage {
         top_k: usize,
         category: Option<&str>,
     ) -> Result<Vec<MemorySearchResult>> {
-        let conn = self.conn.lock().unwrap();
-
-        // 单次 JOIN 查询获取向量和记忆全部字段，避免 N+1 和死锁
-        let mut sql = String::from(
-            "SELECT m.id, m.namespace, m.content, m.summary, m.entities, m.topics, \
-             m.category, m.importance, m.connections, m.consolidated, m.source, \
-             m.created_at, m.updated_at, v.embedding \
-             FROM memory_vectors v JOIN memories m ON m.id = v.id WHERE 1=1",
-        );
-        let mut conditions: Vec<String> = Vec::new();
-        if let Some(ns) = namespace {
-            conditions.push(format!("m.namespace = '{}'", escape_sql(ns)));
+        let mut guard = self.snapshot.lock().unwrap();
+        let expired = guard
+            .as_ref()
+            .map(|s| s.loaded_at.elapsed() > SNAPSHOT_TTL)
+            .unwrap_or(true);
+        if expired {
+            // 首次检索/写入后/快照过期时一次性加载；之后所有检索都命中内存
+            let rows = {
+                let conn = self.conn.lock().unwrap();
+                load_snapshot(&conn)?
+            };
+            *guard = Some(SearchSnapshot {
+                loaded_at: Instant::now(),
+                rows,
+            });
         }
-        if let Some(cat) = category {
-            conditions.push(format!("m.category = '{}'", escape_sql(cat)));
-        }
-        if !conditions.is_empty() {
-            sql.push_str(" AND ");
-            sql.push_str(&conditions.join(" AND "));
-        }
+        let snapshot = guard.as_ref().unwrap();
 
-        let mut stmt = conn.prepare(&sql)?;
-        let rows: Vec<(Memory, Vec<f32>)> = stmt
-            .query_map([], |row| {
-                let memory = row_to_memory(row)?;
-                let blob: Vec<u8> = row.get(13)?;
-                Ok((memory, bytes_to_f32_vec(&blob)))
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-
-        if rows.is_empty() {
+        if snapshot.rows.is_empty() {
             return Ok(vec![]);
         }
 
-        // 计算余弦相似度
-        let mut scored: Vec<(f64, Memory)> = rows
-            .into_iter()
-            .map(|(mem, emb)| {
-                let sim = cosine_similarity(query_embedding, &emb);
-                (sim, mem)
-            })
+        // 计算余弦相似度（命名空间/分类过滤也在内存里做）
+        let mut scored: Vec<(f64, &Memory)> = snapshot
+            .rows
+            .iter()
+            .filter(|(mem, _)| namespace.map_or(true, |ns| mem.namespace == ns))
+            .filter(|(mem, _)| category.map_or(true, |cat| mem.category == cat))
+            .map(|(mem, emb)| (cosine_similarity(query_embedding, emb), mem))
             .collect();
 
         scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
@@ -322,22 +345,84 @@ impl SQLiteStorage {
         Ok(scored
             .into_iter()
             .map(|(sim, mem)| MemorySearchResult {
-                memory: mem,
+                memory: mem.clone(),
                 similarity: sim,
             })
             .collect())
     }
 
     // ------------------------------------------------------------------
+    // 字面检索（大小写不敏感子串）
+    // ------------------------------------------------------------------
+
+    /// 字面检索：IP、UUID、主机名、错误码这类精确查找，不走向量、毫秒级返回。
+    pub fn search_text(
+        &self,
+        needle: &str,
+        namespace: Option<&str>,
+        category: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<TextHit>> {
+        let needle = needle.trim();
+        if needle.is_empty() {
+            return Ok(vec![]);
+        }
+        let pattern = format!("%{}%", escape_like(needle));
+        let conn = self.conn.lock().unwrap();
+
+        let mut sql = String::from(
+            "SELECT * FROM memories WHERE (content LIKE ?1 ESCAPE '\\' \
+             OR ifnull(summary,'') LIKE ?1 ESCAPE '\\')",
+        );
+        let mut vals: Vec<Box<dyn rusqlite::ToSql>> = vec![Box::new(pattern)];
+        if let Some(ns) = namespace {
+            sql.push_str(" AND namespace = ?");
+            vals.push(Box::new(ns.to_string()));
+        }
+        if let Some(cat) = category {
+            sql.push_str(" AND category = ?");
+            vals.push(Box::new(cat.to_string()));
+        }
+
+        let mut stmt = conn.prepare(&sql)?;
+        let refs: Vec<&dyn rusqlite::ToSql> = vals.iter().map(|v| v.as_ref()).collect();
+        let rows = stmt.query_map(refs.as_slice(), row_to_memory)?;
+
+        let mut hits: Vec<TextHit> = Vec::new();
+        for row in rows {
+            let memory = row?;
+            let (match_count, snippet) = literal_match(&memory, needle);
+            if match_count > 0 {
+                hits.push(TextHit { memory, match_count, snippet });
+            }
+        }
+        hits.sort_by(|a, b| {
+            b.match_count
+                .cmp(&a.match_count)
+                .then_with(|| b.memory.updated_at.cmp(&a.memory.updated_at))
+        });
+        hits.truncate(limit);
+        Ok(hits)
+    }
+
+    // ------------------------------------------------------------------
     // WAL 维护
     // ------------------------------------------------------------------
 
-    /// 主动 checkpoint：把 WAL 内容合并回主库并截断 WAL 文件。
+    /// 周期性 checkpoint：PASSIVE 不阻塞读写，在独立连接上执行，避免把检索卡在落盘后面。
     /// WAL 模式下数据先写 WAL，只有 checkpoint 后才真正落主库文件——
     /// 容器环境必须周期性执行，避免最新数据长期只存在于 WAL（卷意外即全灭）。
-    /// TRUNCATE 遇并发读写会返回 busy（不报错），等下一轮即可。
     pub fn checkpoint(&self) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.ckpt_conn.lock().unwrap();
+        let _ = conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
+        })?;
+        Ok(())
+    }
+
+    /// 退出前 checkpoint：TRUNCATE 截断 WAL 文件（此时已停止接新请求）
+    pub fn checkpoint_truncate(&self) -> Result<()> {
+        let conn = self.ckpt_conn.lock().unwrap();
         let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
             Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
         })?;
@@ -432,9 +517,13 @@ impl SQLiteStorage {
 
     /// 库中是否已存在向量（决定 search 走向量检索还是文本回退）
     pub fn has_vectors(&self) -> Result<bool> {
+        Ok(self.count_vectors()? > 0)
+    }
+
+    /// 向量条数（stats 用）
+    pub fn count_vectors(&self) -> Result<i64> {
         let conn = self.conn.lock().unwrap();
-        let n: i64 = conn.query_row("SELECT COUNT(*) FROM memory_vectors", [], |r| r.get(0))?;
-        Ok(n > 0)
+        Ok(conn.query_row("SELECT COUNT(*) FROM memory_vectors", [], |r| r.get(0))?)
     }
 
     /// 更新或插入一条记忆的向量嵌入
@@ -445,6 +534,8 @@ impl SQLiteStorage {
             "INSERT OR REPLACE INTO memory_vectors (id, embedding) VALUES (?, ?)",
             params![id, blob],
         )?;
+        drop(conn);
+        self.invalidate_snapshot();
         Ok(())
     }
 
@@ -473,6 +564,22 @@ impl SQLiteStorage {
 // ------------------------------------------------------------------
 // 辅助函数
 // ------------------------------------------------------------------
+
+/// 一次性加载全部「记忆 + 向量」用于检索快照
+fn load_snapshot(conn: &Connection) -> Result<Vec<(Memory, Vec<f32>)>> {
+    let mut stmt = conn.prepare(
+        "SELECT m.id, m.namespace, m.content, m.summary, m.entities, m.topics, \
+         m.category, m.importance, m.connections, m.consolidated, m.source, \
+         m.created_at, m.updated_at, v.embedding \
+         FROM memory_vectors v JOIN memories m ON m.id = v.id",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        let memory = row_to_memory(row)?;
+        let blob: Vec<u8> = row.get(13)?;
+        Ok((memory, bytes_to_f32_vec(&blob)))
+    })?;
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+}
 
 fn row_to_memory(row: &rusqlite::Row) -> rusqlite::Result<Memory> {
     let entities_str: String = row.get("entities")?;
@@ -531,6 +638,174 @@ fn cosine_similarity(a: &[f32], b: &[f32]) -> f64 {
     dot / (norm_a.sqrt() * norm_b.sqrt())
 }
 
-fn escape_sql(s: &str) -> String {
-    s.replace('\'', "''")
+/// 转义 LIKE 通配符，配合 `ESCAPE '\'` 使用
+fn escape_like(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 4);
+    for c in s.chars() {
+        if matches!(c, '\\' | '%' | '_') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// 大小写不敏感子串定位，返回**字符下标**（不是字节下标，避免中文/emoji 切坏）
+fn find_ci(haystack: &str, needle_lower: &str) -> Option<usize> {
+    if needle_lower.is_empty() {
+        return None;
+    }
+    let lower: String = haystack.chars().flat_map(|c| c.to_lowercase()).collect();
+    let byte_pos = lower.find(needle_lower)?;
+    let mut lower_bytes = 0usize;
+    for (idx, c) in haystack.chars().enumerate() {
+        if lower_bytes >= byte_pos {
+            return Some(idx);
+        }
+        lower_bytes += c.to_lowercase().map(|l| l.len_utf8()).sum::<usize>();
+    }
+    Some(haystack.chars().count())
+}
+
+/// 大小写不敏感命中次数
+fn count_ci(haystack: &str, needle_lower: &str) -> usize {
+    if needle_lower.is_empty() {
+        return 0;
+    }
+    haystack.to_lowercase().match_indices(needle_lower).count()
+}
+
+/// 截取命中位置前后各 ctx 个字符的片段
+fn snippet_around(haystack: &str, needle_lower: &str, ctx: usize) -> Option<String> {
+    let pos = find_ci(haystack, needle_lower)?;
+    let chars: Vec<char> = haystack.chars().collect();
+    let start = pos.saturating_sub(ctx);
+    let end = (pos + needle_lower.chars().count() + ctx).min(chars.len());
+    let mut out = String::new();
+    if start > 0 {
+        out.push('…');
+    }
+    out.extend(&chars[start..end]);
+    if end < chars.len() {
+        out.push('…');
+    }
+    Some(out)
+}
+
+/// 统计一条记忆的命中次数并生成 snippet（优先正文，其次摘要）
+fn literal_match(memory: &Memory, needle: &str) -> (usize, String) {
+    let needle_lower = needle.to_lowercase();
+    let content_hits = count_ci(&memory.content, &needle_lower);
+    let summary_hits = memory
+        .summary
+        .as_deref()
+        .map(|s| count_ci(s, &needle_lower))
+        .unwrap_or(0);
+    let snippet = if content_hits > 0 {
+        snippet_around(&memory.content, &needle_lower, 60).unwrap_or_default()
+    } else {
+        memory
+            .summary
+            .as_deref()
+            .and_then(|s| snippet_around(s, &needle_lower, 60))
+            .unwrap_or_default()
+    };
+    (content_hits + summary_hits, snippet)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_db() -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("am-test-{}.db", uuid::Uuid::new_v4()))
+    }
+
+    fn cleanup(path: &Path) {
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{}", path.display(), suffix));
+        }
+    }
+
+    #[test]
+    fn escape_like_escapes_wildcards() {
+        assert_eq!(escape_like("100%_a\\b"), "100\\%\\_a\\\\b");
+        assert_eq!(escape_like("192.168.25.11"), "192.168.25.11");
+    }
+
+    #[test]
+    fn find_ci_and_snippet_keep_char_boundaries() {
+        let hay = "前缀🎉192.168.25.11:80 后缀中文";
+        let pos = find_ci(hay, "192.168.25.11").unwrap();
+        assert_eq!(hay.chars().nth(pos), Some('1'));
+        let snip = snippet_around(hay, "192.168.25.11", 2).unwrap();
+        assert!(snip.contains("192.168.25.11"));
+        assert!(snip.contains('🎉'));
+        // 大小写不敏感
+        assert_eq!(count_ci("ABC abc AbC", "abc"), 3);
+    }
+
+    #[test]
+    fn search_text_finds_literal_and_filters() {
+        let path = temp_db();
+        let storage = SQLiteStorage::open(&path, 8).unwrap();
+        let a = Memory::new(
+            "食堂刷卡服务器 192.168.25.11:80 nginx".to_string(),
+            "ops".to_string(),
+            "fact".to_string(),
+        );
+        let b = Memory::new(
+            "192.168.25.11 出现在另一条 192.168.25.11".to_string(),
+            "other".to_string(),
+            "fact".to_string(),
+        );
+        let c = Memory::new("无关记录".to_string(), "ops".to_string(), "fact".to_string());
+        for m in [&a, &b, &c] {
+            let emb = crate::embedding::pseudo_embedding(&m.content, 8);
+            storage.store(m, Some(&emb)).unwrap();
+        }
+
+        let hits = storage.search_text("192.168.25.11", None, None, 10).unwrap();
+        assert_eq!(hits.len(), 2);
+        // match_count 多的排前面
+        assert_eq!(hits[0].memory.id, b.id);
+        assert!(hits[0].snippet.contains("192.168.25.11"));
+
+        let hits = storage
+            .search_text("192.168.25.11", Some("ops"), None, 10)
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].memory.id, a.id);
+
+        // 通配符按字面量处理，不应匹配到所有记录
+        assert!(storage.search_text("%", None, None, 10).unwrap().is_empty());
+        cleanup(&path);
+    }
+
+    #[test]
+    fn search_snapshot_tracks_writes_and_deletes() {
+        let path = temp_db();
+        let storage = SQLiteStorage::open(&path, 8).unwrap();
+        let a = Memory::new("alpha 内容".to_string(), "ops".to_string(), "fact".to_string());
+        let emb = crate::embedding::pseudo_embedding(&a.content, 8);
+        storage.store(&a, Some(&emb)).unwrap();
+        let q = crate::embedding::pseudo_embedding("alpha", 8);
+        assert_eq!(storage.search(&q, None, 10, None).unwrap().len(), 1);
+
+        // 新增后快照必须失效（而不是继续返回旧结果）
+        let b = Memory::new("beta 内容".to_string(), "ops".to_string(), "fact".to_string());
+        let emb_b = crate::embedding::pseudo_embedding(&b.content, 8);
+        storage.store(&b, Some(&emb_b)).unwrap();
+        assert_eq!(storage.search(&q, None, 10, None).unwrap().len(), 2);
+
+        // 命名空间过滤
+        assert_eq!(storage.search(&q, Some("nope"), 10, None).unwrap().len(), 0);
+
+        // 删除后快照同样要失效
+        storage.delete(&a.id).unwrap();
+        let hits = storage.search(&q, None, 10, None).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].memory.id, b.id);
+        cleanup(&path);
+    }
 }

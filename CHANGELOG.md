@@ -1,5 +1,39 @@
 # 修改记录（agent-memory-rs）
 
+## 2026-12-07 — 检索提速：字面检索 + 内存快照 + WAL checkpoint 解耦
+
+### 现象
+
+2026-12-07 00:44–00:49 两次 `search_memory`（查 `192.168.25.11`）分别耗时 73s / 231s；
+同一实例平时全库检索 0.09–0.16s，无法稳定复现。
+
+### 根因
+
+- 生产容器自 2026-11-01 05:09 起未重启，但检索代码与主干一致：每次查询都要读全部
+  2975 条向量 BLOB（约 18MB）做全表余弦；周期性 `wal_checkpoint(TRUNCATE)` 又和读请求
+  共用同一把连接锁——整机 I/O 抖动时检索会被落盘/换页拖成分钟级。
+- 没有字面检索：IP、UUID 这类字面量只能靠伪嵌入/bigram 相似度碰运气，真正命中的记录
+  进不了 top-k（实测 top10 相似度仅 0.22–0.24，全是无关记录）。
+- embedding 客户端超时只包住「拿到响应头」，读 body 不受超时约束。
+
+### 改动
+
+1. 新增 MCP 工具 `search_text`：大小写不敏感子串检索（正文+摘要），绑定参数 + LIKE 转义，
+   返回 `match_count`/`snippet`。IP/UUID/主机名/错误码走这里，毫秒级。
+2. `search_memory`：字面命中始终前置（`match=literal`）；嵌入失败降级为字面检索而不是报错；
+   空查询仍返回最新；结果新增 `match` 字段；日志新增 `mode`/`embed_ms`/`db_ms`/`total_ms`。
+3. 检索快照：全量「记忆+向量」加载进内存（TTL 300s，写入/删除立即失效），
+   检索不再每次读 18MB BLOB。
+4. WAL checkpoint 改用独立连接 + 周期性 PASSIVE，退出时 TRUNCATE；连接设 `busy_timeout=5s`。
+5. 修 embedding 超时：覆盖「响应头 + 读完 body」全过程，超时信息带毫秒数。
+6. `get_memory_stats` 增加 `vector_count` / `embedding_space` / `embedding`（provider/model/dim/base_url）。
+
+### 验证
+
+`cargo test --lib` 5 项通过（LIKE 转义、中文/emoji snippet、字面检索排序过滤、
+快照随写入/删除失效、嵌入失败降级）。部署后经代理：`search_text {"query":"192.168.25.11"}`
+毫秒级返回 3 条；`search_memory` 重复查询命中内存快照 < 100ms。
+
 ## 2026-09-21 — 图谱 label 自由扩展 + graph_create_entity 写入故障修复
 
 ### 故障一：graph_create_entity 带"最简属性"报 Cypher write failed

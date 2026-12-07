@@ -314,12 +314,13 @@ python3 ../bench_python.py
 
 ## MCP tools
 
-### Memory tools (7)
+### Memory tools (8)
 
 | Tool | Description |
 |------|------|
 | `store_memory` | Store a memory (content capped at 10,000 chars, truncated beyond; entities auto-extracted into the graph) |
-| `search_memory` | Semantic vector search (Chinese-friendly, ranked by similarity) |
+| `search_memory` | Semantic vector search (Chinese-friendly). Literal hits are always prepended with `match: "literal"`; if embedding fails it degrades to literal search instead of erroring; logs `embed_ms`/`db_ms` |
+| `search_text` | Literal substring search (case-insensitive, content + summary), returns `match_count` + `snippet`. Use for IPs/UUIDs/hostnames/error codes — no embedding, millisecond-level |
 | `get_memory` | Fetch one memory |
 | `update_memory` | Update a memory (content changes re-embed automatically) |
 | `delete_memory` | Delete a memory (also cleans the graph MemoryRef) |

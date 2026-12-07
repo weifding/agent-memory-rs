@@ -254,12 +254,13 @@ python3 ../bench_python.py
 
 ## MCP 工具列表
 
-### 记忆工具（7 个）
+### 记忆工具（8 个）
 
 | 工具 | 说明 |
 |------|------|
 | `store_memory` | 存储新记忆（content 上限 10000 字符，超长截断；自动抽取实体入图谱） |
-| `search_memory` | 向量语义搜索（中文友好，按相似度排序） |
+| `search_memory` | 向量语义搜索（中文友好）。字面命中始终前置并标 `match: literal`；嵌入失败自动降级为字面检索；日志带 `embed_ms`/`db_ms` |
+| `search_text` | 字面子串检索（大小写不敏感，正文+摘要），返回 `match_count` 与 `snippet`。IP/UUID/主机名/错误码等用它——不走向量、毫秒级 |
 | `get_memory` | 获取单条记忆 |
 | `update_memory` | 更新记忆（content 变更自动重嵌入） |
 | `delete_memory` | 删除记忆（联动清理图谱 MemoryRef） |

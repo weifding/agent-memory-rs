@@ -80,7 +80,7 @@ async fn main() -> Result<()> {
 
     // 周期性 WAL checkpoint：WAL 模式下数据先写 WAL 文件，checkpoint 才合并进主库。
     // 容器环境若从不主动 checkpoint，最新数据长期只存在于 WAL——卷意外即全灭。
-    // 每 30s 一次 TRUNCATE checkpoint 把 WAL 压回主库；遇并发读写 busy 则等下一轮。
+    // PASSIVE + 独立连接：不阻塞读写，避免 I/O 抖动时把检索请求一起卡住。
     {
         let ckpt_storage = storage.clone();
         tokio::spawn(async move {
@@ -185,7 +185,7 @@ async fn main() -> Result<()> {
                 .await?;
             running.waiting().await?;
             // stdin 关闭（客户端退出）后把 WAL 尾部压回主库
-            storage.checkpoint()?;
+            storage.checkpoint_truncate()?;
         }
         "http" | "streamable-http" => {
             use rmcp::transport::streamable_http_server::{
@@ -351,7 +351,7 @@ async fn main() -> Result<()> {
                 .await?;
             // 优雅关闭完成后显式 checkpoint：SIGTERM 默认处理不执行 Drop，
             // 不显式 close 的话 WAL 尾部数据（最多 30s）只在 WAL 文件里
-            storage.checkpoint()?;
+            storage.checkpoint_truncate()?;
             tracing::info!("final wal_checkpoint done, exiting");
         }
         other => {

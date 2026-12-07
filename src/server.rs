@@ -11,11 +11,12 @@ use rmcp::model::{
 use rmcp::service::RequestContext;
 use rmcp::{ErrorData as McpError, RoleServer, ServerHandler};
 use serde_json::{json, Value};
-use std::cmp::Ordering;
+use std::collections::HashSet;
 use std::sync::Arc;
+use std::time::Instant;
 
 use crate::config::AppConfig;
-use crate::embedding::{char_bigrams, EmbeddingClient};
+use crate::embedding::EmbeddingClient;
 use crate::models::{Memory, MemorySearchResult};
 use crate::storage::SQLiteStorage;
 
@@ -92,6 +93,7 @@ impl ServerHandler for MemoryHandler {
         let result = match name {
             "store_memory" => self.handle_store_memory(&args).await,
             "search_memory" => self.handle_search_memory(&args).await,
+            "search_text" => self.handle_search_text(&args).await,
             "update_memory" => self.handle_update_memory(&args).await,
             "get_memory" => self.handle_get_memory(&args).await,
             "delete_memory" => self.handle_delete_memory(&args).await,
@@ -147,6 +149,7 @@ impl ServerHandler for MemoryHandler {
             serde_json::from_value::<serde_json::Map<String, Value>>(props).unwrap_or_default()
         };
 
+        #[allow(unused_mut)]
         let mut tools = vec![
             Tool::new(
                 "store_memory",
@@ -155,8 +158,13 @@ impl ServerHandler for MemoryHandler {
             ),
             Tool::new(
                 "search_memory",
-                "Search memories by semantic similarity (中文友好). 注意：语义 top-k 检索非穷举——召回受查询词与 top_k 限制，宽主题建议 top_k>=20 并换多组关键词；需要某命名空间的全量/分批浏览请用 list_memories",
+                "Search memories by semantic similarity (中文友好). 注意：语义 top-k 检索非穷举——召回受查询词与 top_k 限制，宽主题建议 top_k>=20 并换多组关键词；结果里的字面命中会标 match=literal 排在最前。查 IP/UUID/主机名/错误码等字面量请改用 search_text（毫秒级、不漏召回）",
                 schema(json!({"type":"object","properties":{"query":{"type":"string"},"namespace":{"type":"string"},"top_k":{"type":"integer","description":"返回条数上限，默认与上限见服务端；宽主题检索建议 20+"},"category":{"type":"string"}},"required":["query"]})),
+            ),
+            Tool::new(
+                "search_text",
+                "Literal substring search (case-insensitive, 中文友好). 用于 IP、UUID、主机名、错误码、路径等字面量精确查找：不做语义/向量，毫秒级返回，绕开语义召回漏检。返回 match_count 与命中处 snippet",
+                schema(json!({"type":"object","properties":{"query":{"type":"string","description":"要查找的字面量（子串，大小写不敏感）"},"namespace":{"type":"string"},"category":{"type":"string"},"limit":{"type":"integer","description":"返回条数上限，默认 20，最大 200"}},"required":["query"]})),
             ),
             Tool::new(
                 "update_memory",
@@ -386,72 +394,174 @@ impl MemoryHandler {
     }
 
     async fn handle_search_memory(&self, args: &Value) -> Result<String> {
+        let started = Instant::now();
         let query = args["query"].as_str().unwrap_or("");
         // namespace 缺省 = 全部命名空间（与 Python 版对齐）
         let namespace = args["namespace"].as_str().map(|s| s.to_string());
         let category = args["category"].as_str().map(|s| s.to_string());
         let top_k = (args["top_k"].as_u64().unwrap_or(10) as usize).min(MAX_RESULTS);
 
-        let mut results: Vec<MemorySearchResult> = Vec::new();
-
-        // ① 向量检索路径：库中存在向量时，用同一嵌入函数编码查询
-        if !query.is_empty() && self.storage.has_vectors()? {
-            let emb = self.embed_text(query).await?;
-            let hits = self
-                .storage
-                .search(&emb, namespace.as_deref(), top_k, category.as_deref())?;
-            if !hits.is_empty() {
-                results = hits;
-            }
-        }
-
-        // ② 文本相似度回退（中文友好的字符 bigram Jaccard）；空查询按时间倒序
-        if results.is_empty() {
+        // 空查询：按时间倒序返回（沿用旧行为）
+        if query.trim().is_empty() {
             let all = self.storage.list_filtered(
                 namespace.as_deref(),
                 category.as_deref(),
-                MAX_RESULTS as i32,
+                top_k as i32,
                 0,
             )?;
-            let mut scored: Vec<(f64, Memory)> = if query.is_empty() {
-                all.into_iter().map(|m| (0.0, m)).collect()
-            } else {
-                all.into_iter()
-                    .map(|m| (text_similarity(query, &m.content), m))
-                    .collect()
-            };
-            scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(Ordering::Equal));
-            scored.truncate(top_k);
-            results = scored
-                .into_iter()
-                .map(|(sim, memory)| MemorySearchResult { memory, similarity: sim })
+            let out: Vec<Value> = all
+                .iter()
+                .map(|m| {
+                    json!({
+                        "id": m.id,
+                        "content": m.content,
+                        "summary": m.summary,
+                        "similarity": 0.0,
+                        "match": "recent",
+                        "category": m.category,
+                        "namespace": m.namespace,
+                        "importance": m.importance,
+                        "created_at": m.created_at,
+                    })
+                })
                 .collect();
+            return Ok(serde_json::to_string_pretty(&out)?);
         }
 
-        let out: Vec<Value> = results
-            .iter()
-            .map(|r| {
-                json!({
-                    "id": r.memory.id,
-                    "content": r.memory.content,
-                    "summary": r.memory.summary,
-                    "similarity": (r.similarity * 10000.0).round() / 10000.0,
-                    "category": r.memory.category,
-                    "namespace": r.memory.namespace,
-                    "importance": r.memory.importance,
-                    "created_at": r.memory.created_at,
-                })
-            })
-            .collect();
+        let mut semantic: Vec<MemorySearchResult> = Vec::new();
+        let mut mode = "keyword";
+        let mut embed_ms = 0u64;
+        let mut db_ms = 0u64;
+
+        // ① 语义路径：有向量时编码查询并检索；嵌入失败不报错，降级为字面检索
+        if self.storage.has_vectors()? {
+            let t = Instant::now();
+            match self.embed_text(query).await {
+                Ok(emb) => {
+                    embed_ms = t.elapsed().as_millis() as u64;
+                    let t2 = Instant::now();
+                    semantic = self.storage.search(
+                        &emb,
+                        namespace.as_deref(),
+                        top_k,
+                        category.as_deref(),
+                    )?;
+                    db_ms = t2.elapsed().as_millis() as u64;
+                    if !semantic.is_empty() {
+                        mode = "semantic";
+                    }
+                }
+                Err(e) => {
+                    embed_ms = t.elapsed().as_millis() as u64;
+                    tracing::warn!(
+                        target: "memory::search",
+                        error = %e,
+                        "查询嵌入失败，降级为字面检索"
+                    );
+                }
+            }
+        }
+
+        // ② 字面命中：始终做一次（毫秒级），把语义漏掉的精确匹配补到最前
+        let literal = self.storage.search_text(
+            query,
+            namespace.as_deref(),
+            category.as_deref(),
+            5,
+        )?;
+
+        let mut out: Vec<Value> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        for hit in &literal {
+            seen.insert(hit.memory.id.clone());
+            out.push(json!({
+                "id": hit.memory.id,
+                "content": hit.memory.content,
+                "summary": hit.memory.summary,
+                "similarity": 0.0,
+                "match": "literal",
+                "match_count": hit.match_count,
+                "snippet": hit.snippet,
+                "category": hit.memory.category,
+                "namespace": hit.memory.namespace,
+                "importance": hit.memory.importance,
+                "created_at": hit.memory.created_at,
+            }));
+        }
+        for r in &semantic {
+            if out.len() >= top_k {
+                break;
+            }
+            if !seen.insert(r.memory.id.clone()) {
+                continue;
+            }
+            out.push(json!({
+                "id": r.memory.id,
+                "content": r.memory.content,
+                "summary": r.memory.summary,
+                "similarity": (r.similarity * 10000.0).round() / 10000.0,
+                "match": "semantic",
+                "category": r.memory.category,
+                "namespace": r.memory.namespace,
+                "importance": r.memory.importance,
+                "created_at": r.memory.created_at,
+            }));
+        }
+        out.truncate(top_k);
+
         tracing::info!(
             target: "memory::search",
             query = %query.chars().take(60).collect::<String>(),
             namespace = ?namespace,
             category = ?category,
             top_k = top_k,
-            hits = results.len(),
-            top_similarity = results.first().map(|r| (r.similarity * 10000.0).round() / 10000.0),
+            hits = out.len(),
+            mode = mode,
+            embed_ms = embed_ms,
+            db_ms = db_ms,
+            total_ms = started.elapsed().as_millis() as u64,
+            top_similarity = semantic.first().map(|r| (r.similarity * 10000.0).round() / 10000.0),
             "memory search"
+        );
+        Ok(serde_json::to_string_pretty(&out)?)
+    }
+
+    async fn handle_search_text(&self, args: &Value) -> Result<String> {
+        let started = Instant::now();
+        let query = args["query"].as_str().unwrap_or("");
+        if query.trim().is_empty() {
+            anyhow::bail!("query 不能为空");
+        }
+        let namespace = args["namespace"].as_str();
+        let category = args["category"].as_str();
+        let limit = (args["limit"].as_u64().unwrap_or(20) as usize).min(MAX_RESULTS);
+
+        let hits = self.storage.search_text(query, namespace, category, limit)?;
+        let out: Vec<Value> = hits
+            .iter()
+            .map(|h| {
+                json!({
+                    "id": h.memory.id,
+                    "namespace": h.memory.namespace,
+                    "category": h.memory.category,
+                    "importance": h.memory.importance,
+                    "created_at": h.memory.created_at,
+                    "updated_at": h.memory.updated_at,
+                    "match_count": h.match_count,
+                    "snippet": h.snippet,
+                    "content": h.memory.content,
+                })
+            })
+            .collect();
+
+        tracing::info!(
+            target: "memory::search_text",
+            query = %query.chars().take(60).collect::<String>(),
+            namespace = ?namespace,
+            category = ?category,
+            hits = out.len(),
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "literal search"
         );
         Ok(serde_json::to_string_pretty(&out)?)
     }
@@ -573,7 +683,38 @@ impl MemoryHandler {
     async fn handle_get_stats(&self, args: &Value) -> Result<String> {
         let namespace = args["namespace"].as_str().map(|s| s.to_string());
         let stats = self.storage.get_stats(namespace.as_deref())?;
-        Ok(serde_json::to_string_pretty(&stats)?)
+        let mut out = serde_json::to_value(&stats)?;
+        if let Some(obj) = out.as_object_mut() {
+            // 检索诊断信息：一眼看出当前走的是真向量还是伪嵌入、向量覆盖多少
+            obj.insert(
+                "vector_count".to_string(),
+                json!(self.storage.count_vectors().unwrap_or(-1)),
+            );
+            obj.insert(
+                "embedding_space".to_string(),
+                json!(self
+                    .storage
+                    .get_meta(crate::embedding::META_EMBEDDING_SPACE)
+                    .unwrap_or_default()),
+            );
+            obj.insert(
+                "embedding".to_string(),
+                match &self.embedding {
+                    Some(c) => json!({
+                        "provider": c.provider_name(),
+                        "model": c.model_name(),
+                        "dimensions": c.dimensions,
+                        "base_url": c.base_url(),
+                    }),
+                    None => json!({
+                        "provider": "pseudo-bigram",
+                        "model": "char-bigram",
+                        "dimensions": self.storage.embedding_dim(),
+                    }),
+                },
+            );
+        }
+        Ok(serde_json::to_string_pretty(&out)?)
     }
 }
 
@@ -711,34 +852,46 @@ fn kuzu_value_to_json(v: &kuzu::Value) -> Value {
     }
 }
 
-/// 字符 bigram Jaccard 相似度（修复原按空格分词导致中文全部失效的问题）
-fn text_similarity(query: &str, text: &str) -> f64 {
-    let q = char_bigrams(query);
-    let t = char_bigrams(text);
-    if q.is_empty() {
-        return 0.0;
-    }
-    let inter = q.intersection(&t).count();
-    inter as f64 / (q.len() + t.len() - inter) as f64
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::embedding::{EmbeddingClient, Protocol};
 
-/// 字符 bigram 哈希伪嵌入（L2 归一化）。
-/// 写入与查询使用同一函数即构成端到端向量检索；接入真实 embedding 提供方后替换此函数即可。
-fn pseudo_embedding(text: &str, dim: usize) -> Vec<f32> {
-    let dim = dim.max(1);
-    let mut v = vec![0f32; dim];
-    for g in char_bigrams(text) {
-        let mut h = 0usize;
-        for &b in g.as_bytes() {
-            h = h.wrapping_mul(31).wrapping_add(b as usize);
+    #[tokio::test]
+    async fn search_memory_falls_back_to_literal_when_embedding_fails() {
+        let path =
+            std::env::temp_dir().join(format!("am-server-test-{}.db", uuid::Uuid::new_v4()));
+        let storage = Arc::new(SQLiteStorage::open(&path, 8).unwrap());
+        let mem = Memory::new(
+            "食堂刷卡服务器 192.168.25.11:80 前端".to_string(),
+            "ops".to_string(),
+            "fact".to_string(),
+        );
+        let emb = crate::embedding::pseudo_embedding(&mem.content, 8);
+        storage.store(&mem, Some(&emb)).unwrap();
+
+        // 指向必然拒绝连接的端口：embed 失败应降级为字面检索，而不是把整个查询报错
+        let client = Arc::new(EmbeddingClient::new(
+            Protocol::OpenAi,
+            "http://127.0.0.1:1".to_string(),
+            "test-model".to_string(),
+            None,
+            8,
+        ));
+        let handler =
+            MemoryHandler::new(storage.clone(), None, Some(client), Default::default());
+        let out = handler
+            .handle_search_memory(&json!({"query": "192.168.25.11", "top_k": 5}))
+            .await
+            .unwrap();
+        let v: Value = serde_json::from_str(&out).unwrap();
+        let arr = v.as_array().unwrap();
+        assert_eq!(arr.len(), 1);
+        assert_eq!(arr[0]["match"], "literal");
+        assert_eq!(arr[0]["id"], mem.id);
+
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{}", path.display(), suffix));
         }
-        v[h % dim] += 1.0;
     }
-    let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
-    if norm > 0.0 {
-        for x in &mut v {
-            *x /= norm;
-        }
-    }
-    v
 }
