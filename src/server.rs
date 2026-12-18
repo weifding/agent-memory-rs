@@ -428,24 +428,30 @@ impl MemoryHandler {
             return Ok(serde_json::to_string_pretty(&out)?);
         }
 
+        // ① 快照：常驻内存，检索不读盘。刚启动尚未就绪时等首次加载；
+        //    外部进程直写库后后台重载，期间照常用旧快照
+        let rows = self.storage.ensure_snapshot().await?;
+        let wait_ms = started.elapsed().as_millis() as u64;
+
         let mut semantic: Vec<MemorySearchResult> = Vec::new();
         let mut mode = "keyword";
         let mut embed_ms = 0u64;
         let mut db_ms = 0u64;
 
-        // ① 语义路径：有向量时编码查询并检索；嵌入失败不报错，降级为字面检索
-        if self.storage.has_vectors()? {
+        // ② 语义路径：库里有向量时编码查询并在内存里打分；嵌入失败不报错，降级为字面检索
+        if rows.iter().any(|r| !r.emb.is_empty()) {
             let t = Instant::now();
             match self.embed_text(query).await {
                 Ok(emb) => {
                     embed_ms = t.elapsed().as_millis() as u64;
                     let t2 = Instant::now();
-                    semantic = self.storage.search(
+                    semantic = SQLiteStorage::search_in(
+                        &rows,
                         &emb,
                         namespace.as_deref(),
-                        top_k,
                         category.as_deref(),
-                    )?;
+                        top_k,
+                    );
                     db_ms = t2.elapsed().as_millis() as u64;
                     if !semantic.is_empty() {
                         mode = "semantic";
@@ -462,13 +468,16 @@ impl MemoryHandler {
             }
         }
 
-        // ② 字面命中：始终做一次（毫秒级），把语义漏掉的精确匹配补到最前
-        let literal = self.storage.search_text(
-            query,
+        // ③ 字面命中：始终做一次（内存扫描），把语义漏掉的精确匹配补到最前
+        let t3 = Instant::now();
+        let literal = SQLiteStorage::search_text_in(
+            &rows,
+            query.trim(),
             namespace.as_deref(),
             category.as_deref(),
             5,
-        )?;
+        );
+        let literal_ms = t3.elapsed().as_millis() as u64;
 
         let mut out: Vec<Value> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
@@ -517,8 +526,11 @@ impl MemoryHandler {
             top_k = top_k,
             hits = out.len(),
             mode = mode,
+            snapshot_rows = rows.len(),
+            wait_ms = wait_ms,
             embed_ms = embed_ms,
             db_ms = db_ms,
+            literal_ms = literal_ms,
             total_ms = started.elapsed().as_millis() as u64,
             top_similarity = semantic.first().map(|r| (r.similarity * 10000.0).round() / 10000.0),
             "memory search"
@@ -536,7 +548,9 @@ impl MemoryHandler {
         let category = args["category"].as_str();
         let limit = (args["limit"].as_u64().unwrap_or(20) as usize).min(MAX_RESULTS);
 
-        let hits = self.storage.search_text(query, namespace, category, limit)?;
+        // 快照常驻内存：字面检索是纯内存扫描，不读盘
+        let rows = self.storage.ensure_snapshot().await?;
+        let hits = SQLiteStorage::search_text_in(&rows, query.trim(), namespace, category, limit);
         let out: Vec<Value> = hits
             .iter()
             .map(|h| {
@@ -560,6 +574,7 @@ impl MemoryHandler {
             namespace = ?namespace,
             category = ?category,
             hits = out.len(),
+            snapshot_rows = rows.len(),
             elapsed_ms = started.elapsed().as_millis() as u64,
             "literal search"
         );
@@ -696,6 +711,11 @@ impl MemoryHandler {
                     .storage
                     .get_meta(crate::embedding::META_EMBEDDING_SPACE)
                     .unwrap_or_default()),
+            );
+            // 检索快照状态：检索只在内存里算，快照未加载/一直在重载就是检索慢的直接原因
+            obj.insert(
+                "snapshot".to_string(),
+                json!(self.storage.snapshot_status()),
             );
             obj.insert(
                 "embedding".to_string(),

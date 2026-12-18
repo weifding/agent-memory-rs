@@ -59,6 +59,10 @@ async fn main() -> Result<()> {
     // 向量空间变化时自动重嵌存量记忆（见 embedding::setup）
     let embedding = agent_memory_server::embedding::setup(&mut config, &storage).await?;
 
+    // 检索快照预热：后台把全部记忆读进内存，之后的检索不读盘。
+    // 放在 embedding::setup 之后——向量空间变化时的存量重嵌会改写向量，先让它写完。
+    storage.warm_snapshot();
+
     // 图谱初始化（仅在启用 graph feature 且配置开启时）
     #[cfg(feature = "graph")]
     let graph: Option<Arc<agent_memory_server::graph::GraphDB>> = if config.graph.enabled {

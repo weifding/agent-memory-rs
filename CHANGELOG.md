@@ -1,5 +1,66 @@
 # 修改记录（agent-memory-rs）
 
+## 2026-12-17 — 检索常驻内存：宿主机内存压力下 search_memory 不再读盘
+
+### 现象
+
+另一 agent 会话报告 `search_memory` 连续超时（>29s），`store_memory` / `get_memory` 正常，
+初步判断「语义检索后端慢」。取 24 小时服务端日志：`search_memory` 3 次全部 ≥30s
+（最慢 total=200.9s，其中 db=175.9s），`search_text` 3 次全部 ≥3s（均值 32s）。
+
+### 根因
+
+- **不存在「语义检索后端」**：日志 `embed_ms=0`，生产没配 embedding（`pseudo-bigram@1536`）。
+- 时间全耗在读盘：104 整机内存 15.9G 已用 14.5G、swap 用 17G、page cache 仅剩 781M，
+  数据库页几乎不在缓存里，读一遍 18MB 向量要 60~200s（宿主机空闲时 1.1s）。
+- 12-07 版快照是「写入即作废 + 5 分钟 TTL」，等于几乎每个会话的首次检索都要重读全库；
+  加载时还占着主连接锁，并发检索和写入一起排队。`search_text` 走 SQL LIKE，同样读盘。
+- 实测对照（修复前同一实例）：`search_memory` ① >180s 超时、② 104.6s（排在①后面等锁）、
+  ③④ 0.24s（快照已在内存）。
+
+### 改动
+
+1. **快照常驻内存**：启动后后台预热一次；store / update / delete 增量维护快照，不再整体作废。
+2. **外部进程直写可检测**：用主连接的 `PRAGMA data_version` 探测（同连接提交不改变该值），
+   发现后后台单飞重载，期间照常用旧快照；读取窗口内发生过写入则本轮作废重读，不丢更新。
+3. **检索路径零读盘**：`search_memory` / `search_text` 都在内存快照上算，`search_text` 不再走
+   SQL LIKE；加载走独立只读连接，不占主连接（重载期间 get / store / list 照常）。
+4. **有界等待**：尚无快照（刚启动）时检索等待首次加载，上限 300s 后报错；加载失败 5s 后重试。
+5. **`get_memory_stats` 计数走内存快照**：它是健康检查工具，自己却要 SQL 全表扫描
+   （实测 16.5s）；快照未就绪时退回 SQL，两条路数字一致（有单测）。
+6. **可诊断**：search 日志增加 `snapshot_rows` / `wait_ms` / `literal_ms`；
+   `get_memory_stats` 增加 `snapshot{loaded,rows,age_s,reloading,reload_needed}`。
+7. **部署**：容器加 `--memory 512m --memory-swap 512m`，禁止该容器使用 swap，
+   保证快照留在物理内存里。
+
+### 验证
+
+`cargo test --lib` 11 项通过，其中三项是这次设计的前提，均实测成立：
+`PRAGMA data_version` 对同连接提交不变、对外部直写会变；**周期性 PASSIVE checkpoint 不会**
+被误判为外部直写（TRUNCATE 会，所以它只能留在退出路径，已用断言钉住）；加载窗口内的写入
+不会丢（本轮作废重读）。
+
+部署后（12-18，镜像 `b907d53f0a90`；当时 104 宿主机 swap 仍占 19.7G）经本机代理实测，
+与修复前同一调用序列对比：
+
+| 调用 | 修复前（12-07 版） | 修复后 |
+|---|---|---|
+| `get_memory_stats` | 16.49s | 0.09s |
+| `search_text` | 0.98s / 1.06s | 0.02s / 0.03s |
+| `search_memory` 第 1 次 | >180s（客户端超时） | 0.04s |
+| `search_memory` 第 2 次 | 104.58s | 0.02s |
+| `search_memory` 第 3、4 次 | 0.24s / 0.23s | 0.03s |
+
+- 600 次检索（`search_memory` / `search_text` 各 300）前后，服务进程 `/proc/<pid>/io` 的
+  `rchar` 与 `read_bytes` **一字节未变**、`majflt` 不变——检索路径确实不读盘，与 page cache
+  冷热无关。耗时：`search_memory` 中位 30.6ms / p95 44.2ms / 最大 63.6ms；
+  `search_text` 中位 16.3ms / 最大 51.5ms。
+- 启动预热 125ms 读入 3534 行（部署前先顺序读一遍库文件，0.8s）；容器 cgroup
+  `swap_usage=0`、内存占用 44MB。
+- 写入后 42ms 即可检索到（不重载）；期间其他 agent 的写入把快照从 3534 增量推到 3535，无重载。
+- 外部直写（`sqlite3` 直接删一行命名空间登记）：下一次检索 0.04s 立即返回，
+  后台 1.3s 完成重载，期间没有请求被挡住。
+
 ## 2026-12-07 — 检索提速：字面检索 + 内存快照 + WAL checkpoint 解耦
 
 ### 现象

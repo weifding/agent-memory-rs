@@ -1,6 +1,6 @@
 # 本机开发/运维须知（agent-memory-rs）
 
-> 适用于在本机（Windows）这个仓库里工作的所有人和 agent。最后更新：2026-11-24。
+> 适用于在本机（Windows）这个仓库里工作的所有人和 agent。最后更新：2026-12-18。
 
 ## 1. 铁律：本机只跑代理，不跑本地服务
 
@@ -63,6 +63,21 @@ EOF
 ```
 
 `inJob=False` 才对。是 `True` 就重来一遍：`taskkill //F //IM agent-memory-proxy.exe`，然后 `bash scripts/start_memory_proxy.sh --detach`。
+
+### 检索超时（search_memory / search_text 超过 30s）怎么查
+
+检索只在内存快照上算，**不读盘、也没有「语义检索后端」**（生产没配 embedding，走的是字符 bigram
+伪嵌入，`embed_ms` 恒为 0）。所以检索慢只有两种可能，按顺序看：
+
+1. `get_memory_stats` → `snapshot`：`loaded=false` 或 `reloading=true` = 快照没就绪或在重载
+   （刚重启、或外部进程直写数据库后）。此时检索会等首次加载，而加载要读一遍全库，
+   宿主机内存紧张时是分钟级。
+2. `ssh root@192.168.25.104 "free -m"`：`buff/cache` 只剩几百 M、`Swap used` 十几 G = 104 整机
+   内存被挤光，数据库页不在缓存里，任何读盘都极慢（2026-12-17：读 18MB 用了 60~200s）。
+   这不是记忆服务的问题，是 104 上 mediatools 那组容器把内存吃满了，要处理得从那边入手。
+
+分阶段耗时在 104 的服务端日志里：`docker logs agent-memory | grep memory::search`，
+看 `wait_ms`（等快照）/ `embed_ms` / `db_ms`（内存打分）/ `literal_ms`（字面扫描）。
 
 ## 4. 出现了本地独有数据：同步到 104
 

@@ -26,6 +26,9 @@ HOST_PORT="${HOST_PORT:-8888}"
 CONTAINER_PORT="${CONTAINER_PORT:-8888}"
 VOLUME_NAME="${VOLUME_NAME:-agent-memory-data}"
 AUTH_TOKEN="${AUTH_TOKEN:-$(openssl rand -hex 32 2>/dev/null || echo 'change-me-in-production')}"
+# 内存上限；--memory-swap 与之相等 = 禁止该容器使用 swap。检索快照常驻内存，
+# 一旦被换出去，宿主机内存紧张时检索又会变成分钟级（见 CHANGELOG 2026-12-17）
+MEMORY_LIMIT="${MEMORY_LIMIT:-512m}"
 REMOVE_MODE=false
 
 for arg in "$@"; do
@@ -78,6 +81,7 @@ ssh "${SSH_USER}@${SSH_HOST}" "docker run -d \
   --restart unless-stopped \
   -p ${HOST_PORT}:${CONTAINER_PORT} \
   -v ${VOLUME_NAME}:/data \
+  --memory ${MEMORY_LIMIT} --memory-swap ${MEMORY_LIMIT} \
   -e AGENT_MEMORY_SERVER__AUTH_TOKEN='${AUTH_TOKEN}' \
   ${FULL_IMAGE}"
 

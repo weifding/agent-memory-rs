@@ -1,30 +1,83 @@
 //! SQLite 存储层 — 记忆 CRUD + 向量语义检索
 
-use anyhow::{Context, Result};
+use anyhow::{anyhow, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use tokio::sync::watch;
 
 use crate::models::{Memory, MemorySearchResult, MemoryStats, Namespace, TextHit};
 
-/// 检索快照有效期：过期后重新从 SQLite 加载，兼顾外部进程直写数据库的可见性
-const SNAPSHOT_TTL: Duration = Duration::from_secs(300);
+/// 尚无快照（刚启动）时检索最多等多久：超过即报错，不无限挂起
+const SNAPSHOT_WAIT_LIMIT: Duration = Duration::from_secs(300);
+/// 快照加载失败后的重试间隔
+const SNAPSHOT_RETRY_DELAY: Duration = Duration::from_secs(5);
+/// 重载窗口内发生过写入则本次结果作废重读，最多试几轮
+const SNAPSHOT_MAX_ATTEMPTS: usize = 3;
 
-/// 全量「记忆 + 向量」快照。语义检索全在内存里算，避免每次查询都读十几 MB BLOB；
-/// 102 那种整机 I/O 抖动时也不会再把检索拖成分钟级。
-struct SearchSnapshot {
-    loaded_at: Instant,
-    rows: Vec<(Memory, Vec<f32>)>,
+/// 检索快照的一行：记忆 + 向量 + 预先小写化的文本。
+#[derive(Clone)]
+pub struct SnapRow {
+    pub memory: Memory,
+    /// 没有向量的记忆为空 vec（不参与语义打分）
+    pub emb: Vec<f32>,
+    content_lower: String,
+    summary_lower: String,
+}
+
+impl SnapRow {
+    fn new(memory: Memory, emb: Vec<f32>) -> Self {
+        let content_lower = memory.content.to_lowercase();
+        let summary_lower = memory
+            .summary
+            .as_deref()
+            .map(|s| s.to_lowercase())
+            .unwrap_or_default();
+        Self { memory, emb, content_lower, summary_lower }
+    }
+}
+
+/// 检索快照状态（get_memory_stats 诊断用）
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct SnapshotStatus {
+    pub loaded: bool,
+    pub rows: usize,
+    pub age_s: u64,
+    pub reloading: bool,
+    pub reload_needed: bool,
+}
+
+/// 检索快照：全量「记忆 + 向量」常驻内存，启动时加载一次，之后由本进程写入增量维护。
+/// 检索路径因此完全不读盘——宿主机内存紧张、page cache 被挤光时，读盘一次要几十秒，
+/// 而内存检索是毫秒级（2026-12-17：104 swap 用 17G，search_memory 实测 40~200s）。
+struct SnapshotState {
+    rows: Option<Arc<Vec<SnapRow>>>,
+    /// 快照对应的 PRAGMA data_version；外部进程直写数据库后与当前值不一致 → 重载
+    data_version: Option<i64>,
+    /// 后台重载进行中（单飞）
+    loading: bool,
+    /// 需要重载（首次加载 / 外部直写 / 上次失败）
+    reload_needed: bool,
+    /// 上次加载失败后的最早重试时刻
+    retry_at: Option<Instant>,
+    loaded_at: Option<Instant>,
 }
 
 pub struct SQLiteStorage {
     conn: Mutex<Connection>,
     /// 独立连接跑 WAL checkpoint，避免周期性落盘和读请求抢同一把锁
     ckpt_conn: Mutex<Connection>,
+    /// 独立只读连接：加载快照用，重载期间不占主连接（get/store/list 照常）
+    read_conn: Mutex<Connection>,
     embedding_dim: usize,
-    snapshot: Mutex<Option<SearchSnapshot>>,
+    snapshot: Mutex<SnapshotState>,
+    /// 本进程每次写入 +1。重载窗口内发生过写入，则新读到的数据可能不含这笔写入，需要重读
+    write_gen: AtomicU64,
+    /// 快照状态每次推进 +1；等待首次加载的检索靠它唤醒（watch 不会丢通知）
+    snapshot_epoch: watch::Sender<u64>,
 }
 
 impl SQLiteStorage {
@@ -42,20 +95,66 @@ impl SQLiteStorage {
             .with_context(|| format!("Failed to open SQLite (checkpoint): {:?}", db_path))?;
         ckpt_conn.pragma_update(None, "busy_timeout", 5000i64)?;
 
+        let read_conn = Connection::open(db_path)
+            .with_context(|| format!("Failed to open SQLite (snapshot): {:?}", db_path))?;
+        read_conn.pragma_update(None, "busy_timeout", 5000i64)?;
+
         let storage = Self {
             conn: Mutex::new(conn),
             ckpt_conn: Mutex::new(ckpt_conn),
+            read_conn: Mutex::new(read_conn),
             embedding_dim,
-            snapshot: Mutex::new(None),
+            snapshot: Mutex::new(SnapshotState {
+                rows: None,
+                data_version: None,
+                loading: false,
+                reload_needed: true,
+                retry_at: None,
+                loaded_at: None,
+            }),
+            write_gen: AtomicU64::new(0),
+            snapshot_epoch: watch::channel(0).0,
         };
         storage.init_schema()?;
         Ok(storage)
     }
 
-    /// 写入/更新/删除后作废检索快照，下次检索重新加载
-    fn invalidate_snapshot(&self) {
-        if let Ok(mut g) = self.snapshot.lock() {
-            *g = None;
+    /// 本进程写入后增量更新快照（不重载）。embedding 为 None 时保留该行已有向量。
+    fn snapshot_upsert(&self, memory: Memory, embedding: Option<&[f32]>) {
+        let mut st = self.snapshot.lock().unwrap();
+        self.write_gen.fetch_add(1, Ordering::SeqCst);
+        if let Some(rows) = &mut st.rows {
+            let rows = Arc::make_mut(rows);
+            let idx = rows.iter().position(|r| r.memory.id == memory.id);
+            let emb = match embedding {
+                Some(e) => e.to_vec(),
+                None => idx.map(|i| rows[i].emb.clone()).unwrap_or_default(),
+            };
+            let row = SnapRow::new(memory, emb);
+            match idx {
+                Some(i) => rows[i] = row,
+                None => rows.push(row),
+            }
+        }
+    }
+
+    fn snapshot_remove(&self, id: &str) {
+        let mut st = self.snapshot.lock().unwrap();
+        self.write_gen.fetch_add(1, Ordering::SeqCst);
+        if let Some(rows) = &mut st.rows {
+            let rows = Arc::make_mut(rows);
+            rows.retain(|r| r.memory.id != id);
+        }
+    }
+
+    fn snapshot_set_embedding(&self, id: &str, embedding: &[f32]) {
+        let mut st = self.snapshot.lock().unwrap();
+        self.write_gen.fetch_add(1, Ordering::SeqCst);
+        if let Some(rows) = &mut st.rows {
+            let rows = Arc::make_mut(rows);
+            if let Some(r) = rows.iter_mut().find(|r| r.memory.id == id) {
+                r.emb = embedding.to_vec();
+            }
         }
     }
 
@@ -152,7 +251,7 @@ impl SQLiteStorage {
 
         tx.commit()?;
         drop(conn);
-        self.invalidate_snapshot();
+        self.snapshot_upsert(memory.clone(), embedding);
         Ok(memory.id.clone())
     }
 
@@ -188,7 +287,7 @@ impl SQLiteStorage {
         tx.commit()?;
         drop(conn);
         if deleted {
-            self.invalidate_snapshot();
+            self.snapshot_remove(id);
         }
         Ok(deleted)
     }
@@ -248,9 +347,12 @@ impl SQLiteStorage {
             )?;
         }
         drop(conn);
-        self.invalidate_snapshot();
-
-        self.get(memory_id)
+        let updated = match self.get(memory_id)? {
+            Some(m) => m,
+            None => return Ok(None),
+        };
+        self.snapshot_upsert(updated.clone(), new_embedding);
+        Ok(Some(updated))
     }
 
     /// 列表查询（namespace 可为 None = 全部命名空间）
@@ -298,9 +400,269 @@ impl SQLiteStorage {
     }
 
     // ------------------------------------------------------------------
-    // 向量语义检索
+    // 检索快照：加载、重载、增量维护
     // ------------------------------------------------------------------
 
+    /// 看一眼快照：返回 (当前快照, 是否应触发重载)。
+    /// 用主连接的 PRAGMA data_version 探测外部进程直写——本进程的写入经同一连接提交，不会改变该值。
+    fn peek_snapshot(&self) -> Result<(Option<Arc<Vec<SnapRow>>>, bool)> {
+        let version = self.data_version()?;
+        let st = self.snapshot.lock().unwrap();
+        let changed = match (&st.rows, st.data_version) {
+            (Some(_), Some(v)) => v != version,
+            _ => true,
+        };
+        let due = st.retry_at.map_or(true, |t| Instant::now() >= t);
+        Ok((st.rows.clone(), (changed || st.reload_needed) && !st.loading && due))
+    }
+
+    fn data_version(&self) -> Result<i64> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn.pragma_query_value(None, "data_version", |r| r.get(0))?)
+    }
+
+    /// 同步版取快照（测试与 bench 用；请求路径走 [`Self::ensure_snapshot`]）
+    fn ensure_snapshot_blocking(&self) -> Result<Arc<Vec<SnapRow>>> {
+        let (_, need_reload) = self.peek_snapshot()?;
+        if need_reload {
+            self.reload_blocking()?;
+        }
+        self.snapshot
+            .lock()
+            .unwrap()
+            .rows
+            .clone()
+            .context("检索快照不可用")
+    }
+
+    /// 请求路径取快照：已有快照立即返回（需要重载时后台单飞进行，期间照常用旧快照）；
+    /// 尚无快照（刚启动）时等待首次加载完成。
+    pub async fn ensure_snapshot(self: &Arc<Self>) -> Result<Arc<Vec<SnapRow>>> {
+        let mut epoch = self.snapshot_epoch.subscribe();
+        let deadline = Instant::now() + SNAPSHOT_WAIT_LIMIT;
+        loop {
+            let (rows, need_reload) = self.peek_snapshot()?;
+            if let Some(rows) = rows {
+                if need_reload {
+                    self.spawn_reload();
+                }
+                return Ok(rows);
+            }
+            if Instant::now() >= deadline {
+                return Err(anyhow!("检索快照尚未就绪（数据库读取过慢），请稍后重试"));
+            }
+            if need_reload {
+                self.spawn_reload();
+            }
+            // 等状态推进；超时兜底轮询，加载失败重试时也不会错过
+            let _ = tokio::time::timeout(Duration::from_millis(500), epoch.changed()).await;
+        }
+    }
+
+    /// 启动后预热：后台把快照读进内存，首个检索不必等
+    pub fn warm_snapshot(self: &Arc<Self>) {
+        if let Ok((rows, need_reload)) = self.peek_snapshot() {
+            if rows.is_none() || need_reload {
+                self.spawn_reload();
+            }
+        }
+    }
+
+    /// 后台单飞重载
+    fn spawn_reload(self: &Arc<Self>) {
+        {
+            let mut st = self.snapshot.lock().unwrap();
+            if st.loading {
+                return;
+            }
+            st.loading = true;
+        }
+        let worker = Arc::clone(self);
+        let watcher = Arc::clone(self);
+        tokio::spawn(async move {
+            let started = Instant::now();
+            let result = tokio::task::spawn_blocking(move || worker.reload_blocking()).await;
+            match result {
+                Ok(Ok(rows)) => tracing::info!(
+                    target: "storage",
+                    rows,
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    "检索快照已加载"
+                ),
+                Ok(Err(e)) => tracing::warn!(target: "storage", error = %e, elapsed_ms = started.elapsed().as_millis() as u64, "检索快照加载失败"),
+                Err(e) => {
+                    // 任务 panic 时 reload_blocking 没机会收尾；不复位的话 loading 永远为 true，再也不重载
+                    watcher.reload_aborted();
+                    tracing::error!(target: "storage", error = %e, "检索快照加载任务异常退出");
+                }
+            }
+        });
+    }
+
+    /// 加载任务异常退出后的复位
+    fn reload_aborted(&self) {
+        if let Ok(mut st) = self.snapshot.lock() {
+            st.loading = false;
+            st.reload_needed = true;
+            st.retry_at = Some(Instant::now() + SNAPSHOT_RETRY_DELAY);
+        }
+    }
+
+    /// 重载快照。读到一半若有写入，结果可能过期，届时重读；最终失败则保留旧快照并稍后重试。
+    fn reload_blocking(&self) -> Result<usize> {
+        let mut last_err = None;
+        for attempt in 1..=SNAPSHOT_MAX_ATTEMPTS {
+            match self.reload_once() {
+                Ok(n) => {
+                    self.snapshot_epoch.send_modify(|e| *e += 1);
+                    return Ok(n);
+                }
+                Err(ReloadError::Stale) => {
+                    tracing::debug!(target: "storage", attempt, "检索快照加载期间有写入，重读");
+                }
+                Err(ReloadError::Other(e)) => {
+                    last_err = Some(e);
+                    break;
+                }
+            }
+        }
+        {
+            let mut st = self.snapshot.lock().unwrap();
+            st.loading = false;
+            st.reload_needed = true;
+            st.retry_at = Some(Instant::now() + SNAPSHOT_RETRY_DELAY);
+        }
+        self.snapshot_epoch.send_modify(|e| *e += 1);
+        Err(last_err.unwrap_or_else(|| anyhow!("检索快照加载期间数据持续变化，已安排重试")))
+    }
+
+    /// 一轮加载：先记下版本号 → 只读连接读全量 → 复核窗口内没有变化才换入
+    fn reload_once(&self) -> Result<usize, ReloadError> {
+        let version_before = self.data_version().map_err(ReloadError::Other)?;
+        let gen_before = self.write_gen.load(Ordering::SeqCst);
+        let rows = {
+            let conn = self.read_conn.lock().unwrap();
+            load_snapshot(&conn).map_err(ReloadError::Other)?
+        };
+        self.commit_reload(rows, version_before, gen_before)
+    }
+
+    /// 换入快照前的复核。外部直写（版本变了）或本进程写入（代数变了）发生在读取窗口内时，
+    /// 新读到的数据未必包含它，而它的增量已经打在旧快照上——换入会把它弄丢，所以这一轮作废。
+    fn commit_reload(
+        &self,
+        rows: Vec<SnapRow>,
+        version_before: i64,
+        gen_before: u64,
+    ) -> Result<usize, ReloadError> {
+        let mut st = self.snapshot.lock().unwrap();
+        let version_after = self.data_version().map_err(ReloadError::Other)?;
+        if version_after != version_before || self.write_gen.load(Ordering::SeqCst) != gen_before {
+            return Err(ReloadError::Stale);
+        }
+        let n = rows.len();
+        st.rows = Some(Arc::new(rows));
+        st.data_version = Some(version_after);
+        st.loaded_at = Some(Instant::now());
+        st.reload_needed = false;
+        st.loading = false;
+        st.retry_at = None;
+        Ok(n)
+    }
+
+    /// 快照状态（诊断用）
+    pub fn snapshot_status(&self) -> SnapshotStatus {
+        let st = self.snapshot.lock().unwrap();
+        SnapshotStatus {
+            loaded: st.rows.is_some(),
+            rows: st.rows.as_ref().map_or(0, |r| r.len()),
+            age_s: st.loaded_at.map_or(0, |t| t.elapsed().as_secs()),
+            reloading: st.loading,
+            reload_needed: st.reload_needed,
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // 检索（纯内存：输入是快照行，不碰 SQLite）
+    // ------------------------------------------------------------------
+
+    /// 余弦相似度 top-k；只给有向量的行打分。
+    pub fn search_in(
+        rows: &[SnapRow],
+        query_embedding: &[f32],
+        namespace: Option<&str>,
+        category: Option<&str>,
+        top_k: usize,
+    ) -> Vec<MemorySearchResult> {
+        let mut scored: Vec<(f64, &SnapRow)> = rows
+            .iter()
+            .filter(|r| !r.emb.is_empty())
+            .filter(|r| namespace.map_or(true, |ns| r.memory.namespace == ns))
+            .filter(|r| category.map_or(true, |cat| r.memory.category == cat))
+            .map(|r| (cosine_similarity(query_embedding, &r.emb), r))
+            .collect();
+
+        scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+        scored.truncate(top_k);
+
+        scored
+            .into_iter()
+            .map(|(sim, r)| MemorySearchResult {
+                memory: r.memory.clone(),
+                similarity: sim,
+            })
+            .collect()
+    }
+
+    /// 字面检索：IP、UUID、主机名、错误码这类精确查找，不走向量。
+    /// 大小写不敏感子串（正文 + 摘要），按命中次数降序、其次更新时间。
+    pub fn search_text_in(
+        rows: &[SnapRow],
+        needle: &str,
+        namespace: Option<&str>,
+        category: Option<&str>,
+        limit: usize,
+    ) -> Vec<TextHit> {
+        let needle_lower = needle.to_lowercase();
+        if needle_lower.is_empty() {
+            return vec![];
+        }
+        let mut hits: Vec<TextHit> = rows
+            .iter()
+            .filter(|r| namespace.map_or(true, |ns| r.memory.namespace == ns))
+            .filter(|r| category.map_or(true, |cat| r.memory.category == cat))
+            .filter_map(|r| {
+                let content_hits = r.content_lower.match_indices(&needle_lower).count();
+                let summary_hits = if r.summary_lower.is_empty() {
+                    0
+                } else {
+                    r.summary_lower.match_indices(&needle_lower).count()
+                };
+                let source = if content_hits > 0 {
+                    r.memory.content.as_str()
+                } else if summary_hits > 0 {
+                    r.memory.summary.as_deref().unwrap_or("")
+                } else {
+                    return None;
+                };
+                let snippet = snippet_around(source, &needle_lower, 60).unwrap_or_default();
+                Some(TextHit {
+                    memory: r.memory.clone(),
+                    match_count: content_hits + summary_hits,
+                    snippet,
+                })
+            })
+            .collect();
+        hits.sort_by(|a, b| {
+            b.match_count
+                .cmp(&a.match_count)
+                .then_with(|| b.memory.updated_at.cmp(&a.memory.updated_at))
+        });
+        hits.truncate(limit);
+        hits
+    }
+
+    /// 同步版语义检索（测试与 bench 用；请求路径走 ensure_snapshot + search_in）
     pub fn search(
         &self,
         query_embedding: &[f32],
@@ -308,54 +670,11 @@ impl SQLiteStorage {
         top_k: usize,
         category: Option<&str>,
     ) -> Result<Vec<MemorySearchResult>> {
-        let mut guard = self.snapshot.lock().unwrap();
-        let expired = guard
-            .as_ref()
-            .map(|s| s.loaded_at.elapsed() > SNAPSHOT_TTL)
-            .unwrap_or(true);
-        if expired {
-            // 首次检索/写入后/快照过期时一次性加载；之后所有检索都命中内存
-            let rows = {
-                let conn = self.conn.lock().unwrap();
-                load_snapshot(&conn)?
-            };
-            *guard = Some(SearchSnapshot {
-                loaded_at: Instant::now(),
-                rows,
-            });
-        }
-        let snapshot = guard.as_ref().unwrap();
-
-        if snapshot.rows.is_empty() {
-            return Ok(vec![]);
-        }
-
-        // 计算余弦相似度（命名空间/分类过滤也在内存里做）
-        let mut scored: Vec<(f64, &Memory)> = snapshot
-            .rows
-            .iter()
-            .filter(|(mem, _)| namespace.map_or(true, |ns| mem.namespace == ns))
-            .filter(|(mem, _)| category.map_or(true, |cat| mem.category == cat))
-            .map(|(mem, emb)| (cosine_similarity(query_embedding, emb), mem))
-            .collect();
-
-        scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-        scored.truncate(top_k);
-
-        Ok(scored
-            .into_iter()
-            .map(|(sim, mem)| MemorySearchResult {
-                memory: mem.clone(),
-                similarity: sim,
-            })
-            .collect())
+        let rows = self.ensure_snapshot_blocking()?;
+        Ok(Self::search_in(&rows, query_embedding, namespace, category, top_k))
     }
 
-    // ------------------------------------------------------------------
-    // 字面检索（大小写不敏感子串）
-    // ------------------------------------------------------------------
-
-    /// 字面检索：IP、UUID、主机名、错误码这类精确查找，不走向量、毫秒级返回。
+    /// 同步版字面检索（测试用；请求路径走 ensure_snapshot + search_text_in）
     pub fn search_text(
         &self,
         needle: &str,
@@ -367,42 +686,8 @@ impl SQLiteStorage {
         if needle.is_empty() {
             return Ok(vec![]);
         }
-        let pattern = format!("%{}%", escape_like(needle));
-        let conn = self.conn.lock().unwrap();
-
-        let mut sql = String::from(
-            "SELECT * FROM memories WHERE (content LIKE ?1 ESCAPE '\\' \
-             OR ifnull(summary,'') LIKE ?1 ESCAPE '\\')",
-        );
-        let mut vals: Vec<Box<dyn rusqlite::ToSql>> = vec![Box::new(pattern)];
-        if let Some(ns) = namespace {
-            sql.push_str(" AND namespace = ?");
-            vals.push(Box::new(ns.to_string()));
-        }
-        if let Some(cat) = category {
-            sql.push_str(" AND category = ?");
-            vals.push(Box::new(cat.to_string()));
-        }
-
-        let mut stmt = conn.prepare(&sql)?;
-        let refs: Vec<&dyn rusqlite::ToSql> = vals.iter().map(|v| v.as_ref()).collect();
-        let rows = stmt.query_map(refs.as_slice(), row_to_memory)?;
-
-        let mut hits: Vec<TextHit> = Vec::new();
-        for row in rows {
-            let memory = row?;
-            let (match_count, snippet) = literal_match(&memory, needle);
-            if match_count > 0 {
-                hits.push(TextHit { memory, match_count, snippet });
-            }
-        }
-        hits.sort_by(|a, b| {
-            b.match_count
-                .cmp(&a.match_count)
-                .then_with(|| b.memory.updated_at.cmp(&a.memory.updated_at))
-        });
-        hits.truncate(limit);
-        Ok(hits)
+        let rows = self.ensure_snapshot_blocking()?;
+        Ok(Self::search_text_in(&rows, needle, namespace, category, limit))
     }
 
     // ------------------------------------------------------------------
@@ -434,7 +719,36 @@ impl SQLiteStorage {
     // ------------------------------------------------------------------
 
     pub fn get_stats(&self, namespace: Option<&str>) -> Result<MemoryStats> {
+        // 先取快照再拿主连接：别处有「快照锁 → 主连接」的加锁顺序，这里反过来会死锁
+        let snapshot = self.snapshot.lock().unwrap().rows.clone();
         let conn = self.conn.lock().unwrap();
+
+        // 计数走内存快照：这是健康检查工具，宿主机内存紧张时下面的 SQL 全表扫描要十几秒。
+        // 快照未就绪（刚启动）时退回 SQL。
+        if let Some(rows) = &snapshot {
+            let mut by_category = HashMap::new();
+            let (mut total, mut unconsolidated) = (0i64, 0i64);
+            for r in rows
+                .iter()
+                .filter(|r| namespace.map_or(true, |ns| r.memory.namespace == ns))
+            {
+                total += 1;
+                *by_category.entry(r.memory.category.clone()).or_insert(0) += 1;
+                if !r.memory.consolidated {
+                    unconsolidated += 1;
+                }
+            }
+            let mut stmt = conn.prepare("SELECT name FROM namespaces ORDER BY name")?;
+            let namespaces: Vec<String> = stmt
+                .query_map([], |r| r.get(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            return Ok(MemoryStats {
+                total_memories: total,
+                by_category,
+                unconsolidated_count: unconsolidated,
+                namespaces,
+            });
+        }
 
         let (where_clause, ns_param) = if let Some(ns) = namespace {
             ("WHERE namespace = ?".to_string(), Some(ns.to_string()))
@@ -515,11 +829,6 @@ impl SQLiteStorage {
         self.embedding_dim
     }
 
-    /// 库中是否已存在向量（决定 search 走向量检索还是文本回退）
-    pub fn has_vectors(&self) -> Result<bool> {
-        Ok(self.count_vectors()? > 0)
-    }
-
     /// 向量条数（stats 用）
     pub fn count_vectors(&self) -> Result<i64> {
         let conn = self.conn.lock().unwrap();
@@ -535,7 +844,7 @@ impl SQLiteStorage {
             params![id, blob],
         )?;
         drop(conn);
-        self.invalidate_snapshot();
+        self.snapshot_set_embedding(id, embedding);
         Ok(())
     }
 
@@ -565,18 +874,28 @@ impl SQLiteStorage {
 // 辅助函数
 // ------------------------------------------------------------------
 
-/// 一次性加载全部「记忆 + 向量」用于检索快照
-fn load_snapshot(conn: &Connection) -> Result<Vec<(Memory, Vec<f32>)>> {
+/// 一轮加载失败的原因：读取窗口内有写入（重读即可）或真正出错
+#[derive(Debug)]
+enum ReloadError {
+    Stale,
+    Other(anyhow::Error),
+}
+
+/// 一次性加载全部「记忆 + 向量」用于检索快照（没有向量的记忆也进快照，供字面检索）
+fn load_snapshot(conn: &Connection) -> Result<Vec<SnapRow>> {
     let mut stmt = conn.prepare(
         "SELECT m.id, m.namespace, m.content, m.summary, m.entities, m.topics, \
          m.category, m.importance, m.connections, m.consolidated, m.source, \
          m.created_at, m.updated_at, v.embedding \
-         FROM memory_vectors v JOIN memories m ON m.id = v.id",
+         FROM memories m LEFT JOIN memory_vectors v ON v.id = m.id",
     )?;
     let rows = stmt.query_map([], |row| {
         let memory = row_to_memory(row)?;
-        let blob: Vec<u8> = row.get(13)?;
-        Ok((memory, bytes_to_f32_vec(&blob)))
+        let blob: Option<Vec<u8>> = row.get(13)?;
+        Ok(SnapRow::new(
+            memory,
+            blob.map(|b| bytes_to_f32_vec(&b)).unwrap_or_default(),
+        ))
     })?;
     Ok(rows.collect::<Result<Vec<_>, _>>()?)
 }
@@ -638,18 +957,6 @@ fn cosine_similarity(a: &[f32], b: &[f32]) -> f64 {
     dot / (norm_a.sqrt() * norm_b.sqrt())
 }
 
-/// 转义 LIKE 通配符，配合 `ESCAPE '\'` 使用
-fn escape_like(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 4);
-    for c in s.chars() {
-        if matches!(c, '\\' | '%' | '_') {
-            out.push('\\');
-        }
-        out.push(c);
-    }
-    out
-}
-
 /// 大小写不敏感子串定位，返回**字符下标**（不是字节下标，避免中文/emoji 切坏）
 fn find_ci(haystack: &str, needle_lower: &str) -> Option<usize> {
     if needle_lower.is_empty() {
@@ -665,14 +972,6 @@ fn find_ci(haystack: &str, needle_lower: &str) -> Option<usize> {
         lower_bytes += c.to_lowercase().map(|l| l.len_utf8()).sum::<usize>();
     }
     Some(haystack.chars().count())
-}
-
-/// 大小写不敏感命中次数
-fn count_ci(haystack: &str, needle_lower: &str) -> usize {
-    if needle_lower.is_empty() {
-        return 0;
-    }
-    haystack.to_lowercase().match_indices(needle_lower).count()
 }
 
 /// 截取命中位置前后各 ctx 个字符的片段
@@ -692,27 +991,6 @@ fn snippet_around(haystack: &str, needle_lower: &str, ctx: usize) -> Option<Stri
     Some(out)
 }
 
-/// 统计一条记忆的命中次数并生成 snippet（优先正文，其次摘要）
-fn literal_match(memory: &Memory, needle: &str) -> (usize, String) {
-    let needle_lower = needle.to_lowercase();
-    let content_hits = count_ci(&memory.content, &needle_lower);
-    let summary_hits = memory
-        .summary
-        .as_deref()
-        .map(|s| count_ci(s, &needle_lower))
-        .unwrap_or(0);
-    let snippet = if content_hits > 0 {
-        snippet_around(&memory.content, &needle_lower, 60).unwrap_or_default()
-    } else {
-        memory
-            .summary
-            .as_deref()
-            .and_then(|s| snippet_around(s, &needle_lower, 60))
-            .unwrap_or_default()
-    };
-    (content_hits + summary_hits, snippet)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -727,42 +1005,33 @@ mod tests {
         }
     }
 
-    #[test]
-    fn escape_like_escapes_wildcards() {
-        assert_eq!(escape_like("100%_a\\b"), "100\\%\\_a\\\\b");
-        assert_eq!(escape_like("192.168.25.11"), "192.168.25.11");
+    fn emb_of(text: &str) -> Vec<f32> {
+        crate::embedding::pseudo_embedding(text, 8)
+    }
+
+    fn new_memory(content: &str, namespace: &str) -> Memory {
+        Memory::new(content.to_string(), namespace.to_string(), "fact".to_string())
     }
 
     #[test]
-    fn find_ci_and_snippet_keep_char_boundaries() {
+    fn snippet_keeps_char_boundaries() {
         let hay = "前缀🎉192.168.25.11:80 后缀中文";
         let pos = find_ci(hay, "192.168.25.11").unwrap();
         assert_eq!(hay.chars().nth(pos), Some('1'));
         let snip = snippet_around(hay, "192.168.25.11", 2).unwrap();
         assert!(snip.contains("192.168.25.11"));
         assert!(snip.contains('🎉'));
-        // 大小写不敏感
-        assert_eq!(count_ci("ABC abc AbC", "abc"), 3);
     }
 
     #[test]
     fn search_text_finds_literal_and_filters() {
         let path = temp_db();
         let storage = SQLiteStorage::open(&path, 8).unwrap();
-        let a = Memory::new(
-            "食堂刷卡服务器 192.168.25.11:80 nginx".to_string(),
-            "ops".to_string(),
-            "fact".to_string(),
-        );
-        let b = Memory::new(
-            "192.168.25.11 出现在另一条 192.168.25.11".to_string(),
-            "other".to_string(),
-            "fact".to_string(),
-        );
-        let c = Memory::new("无关记录".to_string(), "ops".to_string(), "fact".to_string());
+        let a = new_memory("食堂刷卡服务器 192.168.25.11:80 nginx", "ops");
+        let b = new_memory("192.168.25.11 出现在另一条 192.168.25.11", "other");
+        let c = new_memory("无关记录", "ops");
         for m in [&a, &b, &c] {
-            let emb = crate::embedding::pseudo_embedding(&m.content, 8);
-            storage.store(m, Some(&emb)).unwrap();
+            storage.store(m, Some(&emb_of(&m.content))).unwrap();
         }
 
         let hits = storage.search_text("192.168.25.11", None, None, 10).unwrap();
@@ -777,35 +1046,251 @@ mod tests {
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].memory.id, a.id);
 
+        // 大小写不敏感；摘要里的命中也算
+        let hits = storage.search_text("NGINX", None, None, 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].memory.id, a.id);
+
         // 通配符按字面量处理，不应匹配到所有记录
         assert!(storage.search_text("%", None, None, 10).unwrap().is_empty());
+        assert!(storage.search_text("  ", None, None, 10).unwrap().is_empty());
         cleanup(&path);
     }
 
     #[test]
-    fn search_snapshot_tracks_writes_and_deletes() {
+    fn rows_without_vector_are_found_by_text_but_not_semantically() {
         let path = temp_db();
         let storage = SQLiteStorage::open(&path, 8).unwrap();
-        let a = Memory::new("alpha 内容".to_string(), "ops".to_string(), "fact".to_string());
-        let emb = crate::embedding::pseudo_embedding(&a.content, 8);
-        storage.store(&a, Some(&emb)).unwrap();
-        let q = crate::embedding::pseudo_embedding("alpha", 8);
+        let with_vec = new_memory("带向量的记录", "ops");
+        storage.store(&with_vec, Some(&emb_of(&with_vec.content))).unwrap();
+        let no_vec = new_memory("没有向量的记录 gamma", "ops");
+        storage.store(&no_vec, None).unwrap();
+
+        let hits = storage.search_text("gamma", None, None, 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].memory.id, no_vec.id);
+
+        let hits = storage.search(&emb_of("记录"), None, 10, None).unwrap();
+        assert_eq!(hits.len(), 1, "无向量的行不参与语义打分");
+        assert_eq!(hits[0].memory.id, with_vec.id);
+        cleanup(&path);
+    }
+
+    #[test]
+    fn snapshot_tracks_writes_updates_and_deletes() {
+        let path = temp_db();
+        let storage = SQLiteStorage::open(&path, 8).unwrap();
+        let a = new_memory("alpha 内容", "ops");
+        storage.store(&a, Some(&emb_of(&a.content))).unwrap();
+        let q = emb_of("alpha");
         assert_eq!(storage.search(&q, None, 10, None).unwrap().len(), 1);
 
-        // 新增后快照必须失效（而不是继续返回旧结果）
-        let b = Memory::new("beta 内容".to_string(), "ops".to_string(), "fact".to_string());
-        let emb_b = crate::embedding::pseudo_embedding(&b.content, 8);
-        storage.store(&b, Some(&emb_b)).unwrap();
+        // 新增后立即可见（增量维护，不重载）
+        let b = new_memory("beta 内容", "ops");
+        storage.store(&b, Some(&emb_of(&b.content))).unwrap();
         assert_eq!(storage.search(&q, None, 10, None).unwrap().len(), 2);
 
         // 命名空间过滤
         assert_eq!(storage.search(&q, Some("nope"), 10, None).unwrap().len(), 0);
 
-        // 删除后快照同样要失效
+        // 删除后立即可见
         storage.delete(&a.id).unwrap();
         let hits = storage.search(&q, None, 10, None).unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].memory.id, b.id);
+        cleanup(&path);
+    }
+
+    #[test]
+    fn update_replaces_content_and_keeps_embedding_when_not_reembedded() {
+        let path = temp_db();
+        let storage = SQLiteStorage::open(&path, 8).unwrap();
+        let a = new_memory("alpha 旧内容", "ops");
+        storage.store(&a, Some(&emb_of(&a.content))).unwrap();
+        let _ = storage.ensure_snapshot_blocking().unwrap();
+
+        let new_emb = emb_of("alpha 新内容 gamma");
+        storage
+            .update(&a.id, Some("alpha 新内容 gamma"), None, None, Some(&new_emb))
+            .unwrap();
+        assert!(storage.search_text("旧内容", None, None, 10).unwrap().is_empty());
+        assert_eq!(storage.search_text("gamma", None, None, 10).unwrap().len(), 1);
+
+        // 只改重要度：正文和向量都保留
+        storage.update(&a.id, None, Some(0.9), None, None).unwrap();
+        let hits = storage.search(&new_emb, None, 10, None).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].memory.id, a.id);
+        assert!((hits[0].similarity - 1.0).abs() < 1e-6, "向量未被重嵌时应原样保留");
+        assert_eq!(hits[0].memory.importance, 0.9);
+        cleanup(&path);
+    }
+
+    #[test]
+    fn own_writes_do_not_reload_but_external_writes_do() {
+        let path = temp_db();
+        let storage = SQLiteStorage::open(&path, 8).unwrap();
+        let a = new_memory("alpha 内容", "ops");
+        storage.store(&a, Some(&emb_of(&a.content))).unwrap();
+        let rows = storage.ensure_snapshot_blocking().unwrap();
+        assert_eq!(rows.len(), 1);
+
+        // 本进程写入：增量维护，不应触发重载
+        let b = new_memory("beta 内容", "ops");
+        storage.store(&b, Some(&emb_of(&b.content))).unwrap();
+        let (_, need_reload) = storage.peek_snapshot().unwrap();
+        assert!(!need_reload, "本进程写入不应触发重载");
+        assert_eq!(storage.ensure_snapshot_blocking().unwrap().len(), 2);
+
+        // 外部进程直写（如 sync_local_to_104.py）：应被探测到并重载
+        let ext = Connection::open(&path).unwrap();
+        ext.execute(
+            "INSERT INTO memories (id, namespace, content, created_at, updated_at) \
+             VALUES ('ext-1', 'ops', '外部直入', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        let (_, need_reload) = storage.peek_snapshot().unwrap();
+        assert!(need_reload, "外部直写应触发重载");
+        let rows = storage.ensure_snapshot_blocking().unwrap();
+        assert_eq!(rows.len(), 3);
+        let (_, need_reload) = storage.peek_snapshot().unwrap();
+        assert!(!need_reload, "重载后回到平稳态");
+
+        // 外部删除同样可见
+        ext.execute("DELETE FROM memories WHERE id = 'ext-1'", []).unwrap();
+        assert_eq!(storage.ensure_snapshot_blocking().unwrap().len(), 2);
+        drop(ext);
+        cleanup(&path);
+    }
+
+    #[test]
+    fn stats_from_snapshot_match_sql() {
+        let path = temp_db();
+        let storage = SQLiteStorage::open(&path, 8).unwrap();
+        let a = new_memory("alpha 内容", "ops");
+        let mut b = new_memory("beta 内容", "ops");
+        b.category = "bugfix".to_string();
+        b.consolidated = true;
+        let c = new_memory("gamma 内容", "other");
+        for m in [&a, &b, &c] {
+            storage.store(m, Some(&emb_of(&m.content))).unwrap();
+        }
+
+        // 快照未加载时走 SQL；加载后走内存。两条路的数字必须一致
+        let sql_all = storage.get_stats(None).unwrap();
+        let sql_ops = storage.get_stats(Some("ops")).unwrap();
+        assert!(!storage.snapshot_status().loaded);
+        let _ = storage.ensure_snapshot_blocking().unwrap();
+        let mem_all = storage.get_stats(None).unwrap();
+        let mem_ops = storage.get_stats(Some("ops")).unwrap();
+        for (x, y) in [(&sql_all, &mem_all), (&sql_ops, &mem_ops)] {
+            assert_eq!(x.total_memories, y.total_memories);
+            assert_eq!(x.by_category, y.by_category);
+            assert_eq!(x.unconsolidated_count, y.unconsolidated_count);
+            assert_eq!(x.namespaces, y.namespaces);
+        }
+        assert_eq!(mem_all.total_memories, 3);
+        assert_eq!(mem_all.by_category["bugfix"], 1);
+        assert_eq!(mem_ops.total_memories, 2);
+        assert_eq!(mem_ops.unconsolidated_count, 1);
+
+        // 写入/删除后计数跟着变
+        storage.delete(&a.id).unwrap();
+        assert_eq!(storage.get_stats(None).unwrap().total_memories, 2);
+        assert_eq!(storage.get_stats(Some("ops")).unwrap().total_memories, 1);
+        cleanup(&path);
+    }
+
+    #[test]
+    fn periodic_checkpoints_do_not_look_like_external_writes() {
+        let path = temp_db();
+        let storage = SQLiteStorage::open(&path, 8).unwrap();
+        let a = new_memory("alpha 内容", "ops");
+        storage.store(&a, Some(&emb_of(&a.content))).unwrap();
+        let _ = storage.ensure_snapshot_blocking().unwrap();
+        let need_reload = || storage.peek_snapshot().unwrap().1;
+
+        // 周期性 checkpoint（PASSIVE，每 30s 一次）走另一条连接：不应被当成外部直写，
+        // 否则快照每 30 秒白白重载一次
+        storage.checkpoint().unwrap();
+        assert!(!need_reload(), "空 WAL 上的 checkpoint 不应触发重载");
+
+        // WAL 里有内容时 checkpoint 才有活干
+        let b = new_memory("beta 内容", "ops");
+        storage.store(&b, Some(&emb_of(&b.content))).unwrap();
+        storage.checkpoint().unwrap();
+        assert!(!need_reload(), "回填 WAL 的 checkpoint 不应触发重载");
+
+        // 回填之后的下一次写入会重置 WAL（换 salt）。是本连接自己做的，同样不算外部写入
+        let c = new_memory("gamma 内容", "ops");
+        storage.store(&c, Some(&emb_of(&c.content))).unwrap();
+        assert!(!need_reload(), "写入重置 WAL 头不应触发重载");
+        storage.checkpoint().unwrap();
+        assert!(!need_reload());
+        assert_eq!(storage.ensure_snapshot_blocking().unwrap().len(), 3);
+
+        // 退出前的 TRUNCATE checkpoint 会重置 WAL 头，主连接看到的 data_version 随之变化。
+        // 它只在进程退出后执行，不影响运行期——所以周期性 checkpoint 必须用 PASSIVE，
+        // 改成周期性 TRUNCATE 的话快照会每轮重载一次（这条断言会先失败）。
+        storage.checkpoint_truncate().unwrap();
+        assert!(need_reload(), "TRUNCATE checkpoint 会改变 data_version");
+        assert_eq!(storage.ensure_snapshot_blocking().unwrap().len(), 3);
+        cleanup(&path);
+    }
+
+    #[test]
+    fn write_during_reload_window_is_not_lost() {
+        let path = temp_db();
+        let storage = SQLiteStorage::open(&path, 8).unwrap();
+        let a = new_memory("alpha 内容", "ops");
+        storage.store(&a, Some(&emb_of(&a.content))).unwrap();
+        let _ = storage.ensure_snapshot_blocking().unwrap();
+
+        // 模拟重载窗口内的一次写入：按窗口起点取版本/代数 → 写入（增量打到旧快照）→
+        // 用「不含这笔写入」的数据换入
+        let version = storage.data_version().unwrap();
+        let gen = storage.write_gen.load(Ordering::SeqCst);
+        let b = new_memory("窗口内写入", "ops");
+        storage.store(&b, Some(&emb_of(&b.content))).unwrap();
+        let stale_rows = vec![SnapRow::new(a.clone(), emb_of(&a.content))];
+        assert!(matches!(
+            storage.commit_reload(stale_rows, version, gen),
+            Err(ReloadError::Stale)
+        ));
+        // 旧快照仍带着这笔写入
+        assert_eq!(storage.search_text("窗口内写入", None, None, 10).unwrap().len(), 1);
+
+        // 版本/代数对得上时才换入
+        let version = storage.data_version().unwrap();
+        let gen = storage.write_gen.load(Ordering::SeqCst);
+        let rows = (*storage.ensure_snapshot_blocking().unwrap()).clone();
+        assert_eq!(storage.commit_reload(rows, version, gen).unwrap(), 2);
+        assert!(!storage.snapshot_status().reload_needed);
+        cleanup(&path);
+    }
+
+    #[tokio::test]
+    async fn ensure_snapshot_waits_for_first_load_and_wakes_all_waiters() {
+        let path = temp_db();
+        let storage = Arc::new(SQLiteStorage::open(&path, 8).unwrap());
+        let a = new_memory("alpha 内容", "ops");
+        storage.store(&a, Some(&emb_of(&a.content))).unwrap();
+        assert!(!storage.snapshot_status().loaded, "尚未加载");
+
+        // 多个并发检索在尚无快照时等待同一次后台加载
+        let (r1, r2, r3) = tokio::join!(
+            storage.ensure_snapshot(),
+            storage.ensure_snapshot(),
+            storage.ensure_snapshot()
+        );
+        for rows in [r1.unwrap(), r2.unwrap(), r3.unwrap()] {
+            assert_eq!(rows.len(), 1);
+        }
+        let status = storage.snapshot_status();
+        assert!(status.loaded);
+        assert!(!status.reloading);
+        drop(storage);
         cleanup(&path);
     }
 }
