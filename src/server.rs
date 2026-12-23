@@ -263,96 +263,12 @@ impl ServerHandler for MemoryHandler {
         _context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, McpError> {
         tracing::info!(target: "mcp", "tools/list (client 请求工具列表)");
-        let schema = |props: Value| {
-            serde_json::from_value::<Map<String, Value>>(props).unwrap_or_default()
-        };
-        let names = categories::STANDARD_NAMES;
-        let category = json!({"type": "string", "description": format!("信息类型，只能是标准分类之一：{names}。没传或传了别的值 → uncategorized；别名（如 运维待办 / 部署 / 资产清单）自动归入对应标准分类。各项含义见 list_categories")});
-        let category_filter = json!({"type": "string", "description": "只看这些分类，多个用逗号分隔"});
-        let categories_filter = json!({"type": "array", "items": {"type": "string"}, "description": "只看这些分类（任一命中）"});
-        let ownership = |key: &str, what: &str| (key.to_string(), json!({"type": "string", "maxLength": 200, "description": what}));
-        let namespace = json!({"type": "string", "description": "命名空间（项目/租户）"});
-        let time_bound = json!({"type": "string", "description": "2026-12-01 或完整时间戳；按库里存的 UTC 时间比较，before 含当天"});
-
-        #[allow(unused_mut)]
-        let mut tools = vec![
-            Tool::new(
-                "store_memory",
-                format!("存一条新记忆。content 单条上限 10000 字符（超长截断）。category 只能是标准分类（{names}）：没传或传了别的值 → 归入 uncategorized，别名（如 运维待办 / 部署 / 资产清单）→ 自动归入对应标准分类，后两种情况返回里带 warnings 写明实际落的分类。归属不要塞进 category：namespace = 项目/租户（检索隔离的单位，缺省 default）；project / owner / scope = 属于哪个项目、谁负责、哪一块，可被 search_text / list_memories / bulk_update_memory 按条件过滤。tags = 标签。经本机代理调用是先受理后落库：返回 memory_id 即已受理（status=stored 不代表已落库，通常 1 秒内生效，以 get_memory 回读为准）。memory_id 仅供代理写缓冲层注入，客户端无需传"),
-                schema(json!({"type":"object","properties":{"content":{"type":"string","maxLength":10000,"description":"记忆正文，单条上限 10000 字符，超长截断"},"namespace":namespace,"category":category,"tags":{"type":"array","items":{"type":"string"},"description":"标签"},"importance":{"type":"number","description":"重要度 0~1，缺省 0.5"},"project":ownership("project", "归属：属于哪个项目/系统，如 appoint、103"),"owner":ownership("owner", "归属：谁负责（人/团队）"),"scope":ownership("scope", "归属：范围内的哪一块（模块/环境）"),"memory_id":{"type":"string","description":"可选，代理写缓冲层注入的预生成 UUID；直连客户端无需传"}},"required":["content"]})),
-            ),
-            Tool::new(
-                "search_memory",
-                "语义相似度检索（按相似度排序，中文友好）。生产环境用的是字符 bigram 伪嵌入——衡量的是字面重合度，同义改写召回弱，相似度数值普遍偏低（0.2 上下）属正常。top-k 不是穷举：宽主题把 top_k 调到 20+，并换几组关键词分别查。查询串在某条记忆里整串出现时，该条标 match=literal 排在最前，其余 match=semantic；查询嵌入失败时退化为纯字面命中，不报错。过滤参数（都可选）：namespace、category、project、owner、tag、min_importance。查 IP / UUID / 主机名 / 报错原文 / 路径这类确切字面量用 search_text；按条件翻看某类记忆用 list_memories",
-                schema(json!({"type":"object","properties":{"query":{"type":"string","description":"查询串；空串 = 按时间倒序返回"},"namespace":namespace,"top_k":{"type":"integer","description":"返回条数上限，默认 10、最大 200；宽主题检索建议 20+"},"category":category_filter,"categories":categories_filter,"project":{"type":"string","description":"只看归属该项目（project 字段整串相等，大小写不敏感）"},"owner":{"type":"string","description":"只看该负责人的"},"tag":{"type":"string","description":"只看带该标签的"},"min_importance":{"type":"number","description":"重要度下限"}},"required":["query"]})),
-            ),
-            Tool::new(
-                "search_text",
-                "字面子串检索（大小写不敏感，匹配正文和摘要），毫秒级、不漏检。适合 IP、UUID、主机名、错误码、路径、人名这类确切字面量。query 整串作为一个子串匹配、不拆词：一次查一个确切的词；字面不同的同义写法查不到，这类需求用 search_memory。返回 match_count（命中次数）和 snippet（命中处上下文），按命中次数降序。过滤参数（都可选）：namespace、category、categories、project、owner、tag",
-                schema(json!({"type":"object","properties":{"query":{"type":"string","description":"要查找的字面量（子串，大小写不敏感）"},"namespace":namespace,"category":category_filter,"categories":categories_filter,"project":{"type":"string"},"owner":{"type":"string"},"tag":{"type":"string"},"limit":{"type":"integer","description":"返回条数上限，默认 20，最大 200"}},"required":["query"]})),
-            ),
-            Tool::new(
-                "update_memory",
-                "更新一条记忆。memory_id 必须是完整 36 位 UUID（不支持前缀）。只传需要改的字段，至少传一个：content（同样受 10000 字符上限，超长截断，改了会重新计算向量）/ importance / category / tags / project / owner / scope。category 只能是标准分类（规则同 store_memory）：别名自动归并，其它值归入 uncategorized，返回的 warnings 会说明。project / owner / scope 传空串 \"\" 表示清空。经本机代理调用时返回 {status: queued}：已受理、后台落库（通常 1 秒内生效），以 get_memory 回读为准。要改多条用 bulk_update_memory / merge_category",
-                schema(json!({"type":"object","properties":{"memory_id":{"type":"string","description":"完整 36 位 UUID，不支持前缀"},"content":{"type":"string","maxLength":10000,"description":"更新后的正文"},"importance":{"type":"number"},"category":category,"tags":{"type":"array","items":{"type":"string"},"description":"整体替换标签"},"project":{"type":"string","maxLength":200,"description":"归属项目；传空串清空"},"owner":{"type":"string","maxLength":200,"description":"负责人；传空串清空"},"scope":{"type":"string","maxLength":200,"description":"范围（模块/环境）；传空串清空"}},"required":["memory_id"]})),
-            ),
-            Tool::new("get_memory", "按 ID 取一条记忆的全文和全部元数据（namespace / category / tags / project / owner / scope / importance / created_at / updated_at）。memory_id 必须是完整的 36 位 UUID（如 ffc45dfb-d812-40fa-bd6f-0c2c56315888）；不支持短前缀/片段匹配，传短 ID 会返回 not_found。完整 ID 以 store/search/list 的返回为准。刚 store 的记忆可能还没落库（经代理调用是异步的），此时返回 not_found，稍后重试", schema(json!({"type":"object","properties":{"memory_id":{"type":"string","description":"完整 36 位 UUID，不支持前缀"}},"required":["memory_id"]}))),
-            Tool::new("delete_memory", "Delete a memory by ID（完整 36 位 UUID，不支持前缀）. 经本机代理调用时返回 {status: queued}（已受理、后台落库）。清理低价值记忆的推荐流程：1) list_categories / get_memory_stats 看总量和分类分布；2) list_memories 按 category / 时间分批浏览，每条带 importance、tags、updated_at，便于识别过旧低价值记录；3) 对确认无用的记忆逐条 delete_memory。保留策略：importance>=0.9 的关键决策/安全/架构记忆保留；0.7–0.9 的按时效性判断；<0.7 且长期未更新的可优先清理", schema(json!({"type":"object","properties":{"memory_id":{"type":"string","description":"完整 36 位 UUID，不支持前缀"}},"required":["memory_id"]}))),
-            Tool::new(
-                "list_memories",
-                "按条件翻看记忆（不做相似度），创建时间倒序分页，纯内存毫秒级。不带 namespace = 全部命名空间（与 get_memory_stats 同口径），返回里的 by_namespace 给出当前过滤条件下各命名空间的条数。每条返回完整元数据：id / namespace / category / tags / summary / project / owner / scope / importance / created_at / updated_at；content 只给前 200 字（content_truncated 标明是否截断），全文用 get_memory。过滤参数都可选：namespace、category、categories、project、owner、tag、min_importance、created_after / created_before、updated_after / updated_before。total = 当前条件下的总条数。limit 默认 20、上限 200。适合：复核某类记忆、清理低价值记忆、按归属梳理一个项目的记忆",
-                schema(json!({"type":"object","properties":{"namespace":namespace,"limit":{"type":"integer","description":"每页条数，默认 20，最大 200"},"offset":{"type":"integer","description":"偏移，默认 0"},"category":category_filter,"categories":categories_filter,"project":{"type":"string"},"owner":{"type":"string"},"tag":{"type":"string"},"min_importance":{"type":"number"},"created_after":time_bound,"created_before":time_bound,"updated_after":time_bound,"updated_before":time_bound}})),
-            ),
-            Tool::new(
-                "get_memory_stats",
-                "全库统计，纯内存毫秒级：total_memories、by_category（各分类条数）、by_namespace（各命名空间条数）、namespaces（已登记的命名空间）、unconsolidated_count、vector_count（有向量的条数）、with_ownership（填了 project/owner/scope 的条数），以及诊断信息 snapshot（内存快照状态）和 embedding（当前嵌入方式）。不带 namespace = 全库；带了只统计该命名空间（all_namespaces_total 仍是全库数）。读工具全部走内存快照：排查「检索慢 / 超时」先看 snapshot，loaded=false 或 reloading=true 说明刚重启或在重载",
-                schema(json!({"type":"object","properties":{"namespace":namespace}})),
-            ),
-            Tool::new(
-                "list_categories",
-                "分类体检，纯内存：standard（每个标准分类的说明、条数、最近使用时间）、uncategorized 条数、non_standard（库里现存但不在标准里的分类：条数、是否只有一条、写入时会不会被别名自动归并）、aliases（别名表）、recent_changes（最近的分类变更：谁、何时、把哪条从什么改成什么）。写入时 category 不受控的来源会不断产生 uncategorized——用它发现漂移，再用 merge_category / bulk_update_memory 归并。可选 namespace 只看该命名空间",
-                schema(json!({"type":"object","properties":{"namespace":namespace,"recent_changes":{"type":"integer","description":"返回最近多少条分类变更，默认 20"}}})),
-            ),
-            Tool::new(
-                "bulk_update_memory",
-                "批量修改一组记忆的分类 / 归属（代替几十次 update_memory）。目标二选一：memory_ids（ID 数组，最多 2000 个）或 filter（命中该条件的全部记忆）。要改的字段：category（必须是标准分类，别名可）、project / owner / scope（传 \"\" 清空）。先带 dry_run=true 预演：返回命中条数、分类迁移汇总 moves（从哪个分类、多少条）、样例 ID，不改数据。确认后去掉 dry_run：立即返回 job_id，后台一次事务落库，用 get_job_status 查最终结果（updated / missing / error）。分类变化逐条记审计（list_categories 的 recent_changes 可查）。本工具同步转发、不经代理写队列：后端不可达时直接报错，不会入队重放",
-                schema(json!({"type":"object","properties":{"memory_ids":{"type":"array","items":{"type":"string"},"description":"要点名的记忆 ID（完整 UUID），与 filter 二选一"},"filter":{"type":"object","description":"按条件命中要改的记忆，与 memory_ids 二选一","properties":{"namespace":{"type":"string"},"category":{"type":"string"},"categories":{"type":"array","items":{"type":"string"}},"project":{"type":"string"},"owner":{"type":"string"},"tag":{"type":"string"},"created_after":time_bound,"created_before":time_bound,"updated_after":time_bound,"updated_before":time_bound}},"category":category,"project":{"type":"string","maxLength":200,"description":"归属项目；传空串清空"},"owner":{"type":"string","maxLength":200,"description":"负责人；传空串清空"},"scope":{"type":"string","maxLength":200,"description":"范围（模块/环境）；传空串清空"},"dry_run":{"type":"boolean","description":"true 只预演，不改数据"}}})),
-            ),
-            Tool::new(
-                "merge_category",
-                "把一个分类整体并入标准分类（bulk_update_memory 的快捷方式），用于归并历史遗留分类：如 source=运维待办 → target=todo。source 不必是标准分类，target 必须是。可选 namespace 只并该命名空间。dry_run=true 只预演（返回命中条数与样例 ID）。执行后立即返回 job_id，用 get_job_status 查结果。分类变化逐条记审计",
-                schema(json!({"type":"object","properties":{"source":{"type":"string","description":"要被并入的分类名（库里现存的任意分类）"},"target":{"type":"string","description":format!("并入的标准分类：{names}")},"namespace":namespace,"dry_run":{"type":"boolean","description":"true 只预演，不改数据"}},"required":["source","target"]})),
-            ),
-            Tool::new(
-                "get_job_status",
-                "查 bulk_update_memory / merge_category 的执行结果。传 job_id 查单个：status（running / done / failed）、outcome（matched / updated / category_changed / missing）、error、moves（分类迁移汇总）、source（谁发起的）；不传则列最近 20 个任务。任务记录只在服务端内存里（保留最近 200 个，重启即清）",
-                schema(json!({"type":"object","properties":{"job_id":{"type":"string","description":"批量任务 ID；不传 = 列出最近的任务"}}})),
-            ),
-        ];
-
-        #[cfg(feature = "graph")]
-        if self.graph.is_some() {
-            tools.extend([
-                Tool::new("graph_create_entity", "Create a knowledge graph entity (label 可任意扩展：预设外 label 首次写入自动建表，属性键自动加列，值统一按字符串存储；label 须为 [A-Za-z_][A-Za-z0-9_]* 标识符)", schema(json!({"type":"object","properties":{"label":{"type":"string","pattern":"^[A-Za-z_][A-Za-z0-9_]*$"},"name":{"type":"string"},"properties":{"type":"object","description":"任意键值对，值按字符串存储","additionalProperties":true}},"required":["label","name"]}))),
-                Tool::new("graph_get_entity", "Get a graph entity", schema(json!({"type":"object","properties":{"label":{"type":"string"},"name":{"type":"string"}},"required":["label","name"]}))),
-                Tool::new("graph_list_entities", "List entities", schema(json!({"type":"object","properties":{"label":{"type":"string"},"limit":{"type":"integer"}},"required":["label"]}))),
-                Tool::new("graph_delete_entity", "Delete a graph entity", schema(json!({"type":"object","properties":{"label":{"type":"string"},"name":{"type":"string"}},"required":["label","name"]}))),
-                Tool::new("graph_create_relation", "Create a relation", schema(json!({"type":"object","properties":{"relation":{"type":"string"},"source_label":{"type":"string"},"source_name":{"type":"string"},"target_label":{"type":"string"},"target_name":{"type":"string"}},"required":["relation","source_label","source_name","target_label","target_name"]}))),
-                Tool::new("graph_link_memory", "Link entity to memory", schema(json!({"type":"object","properties":{"entity_label":{"type":"string"},"entity_name":{"type":"string"},"memory_id":{"type":"string"},"content_preview":{"type":"string"}},"required":["entity_label","entity_name","memory_id"]}))),
-                Tool::new("graph_get_related_memories", "Get memory IDs linked to an entity", schema(json!({"type":"object","properties":{"label":{"type":"string"},"name":{"type":"string"}},"required":["label","name"]}))),
-                Tool::new("graph_query", "Execute read-only Cypher", schema(json!({"type":"object","properties":{"cypher":{"type":"string"}},"required":["cypher"]}))),
-                Tool::new("graph_aggregate", "Aggregate by property", schema(json!({"type":"object","properties":{"label":{"type":"string"},"group_by":{"type":"string"}},"required":["label","group_by"]}))),
-                Tool::new("graph_stats", "Get graph statistics", schema(json!({"type":"object"}))),
-                Tool::new("graph_checkpoint", "Manually trigger Kùzu CHECKPOINT", schema(json!({"type":"object"}))),
-            ]);
-        }
-
         // SEP-2549：协议 2026-07-28+ 的客户端（如 ZCode discover 生命周期）把
         // ttlMs/cacheScope 当必填字段做 Zod 严格校验，缺失会导致整个 tools/list
         // 结果被拒收（老协议客户端不认识这两个字段，rmcp 会在服务层为老 peer 剥掉）。
         // 工具清单进程内静态，5 分钟 TTL 足够新鲜；Private = 仅同授权上下文可缓存。
         Ok(ListToolsResult {
-            tools,
+            tools: self.tool_list(),
             next_cursor: None,
             result_type: Some(ResultType::COMPLETE),
             meta: None,
@@ -360,7 +276,6 @@ impl ServerHandler for MemoryHandler {
             cache_scope: Some(CacheScope::Private),
         })
     }
-
     async fn list_resources(
         &self,
         _request: Option<PaginatedRequestParams>,
@@ -440,6 +355,100 @@ impl ServerHandler for MemoryHandler {
                 }
             }
         }
+    }
+}
+
+impl MemoryHandler {
+    /// 工具清单。单独成方法是为了能被单测逐个校验 inputSchema——2026-12-23 出过一次事故：
+    /// store_memory 的归属字段 schema 被写成了数组，校验严格的服务商（DeepSeek）拒掉了整个请求。
+    pub(crate) fn tool_list(&self) -> Vec<Tool> {
+        let schema = |props: Value| {
+            serde_json::from_value::<Map<String, Value>>(props).unwrap_or_default()
+        };
+        let names = categories::STANDARD_NAMES;
+        let category = json!({"type": "string", "description": format!("信息类型，只能是标准分类之一：{names}。没传或传了别的值 → uncategorized；别名（如 运维待办 / 部署 / 资产清单）自动归入对应标准分类。各项含义见 list_categories")});
+        let category_filter = json!({"type": "string", "description": "只看这些分类，多个用逗号分隔"});
+        let categories_filter = json!({"type": "array", "items": {"type": "string"}, "description": "只看这些分类（任一命中）"});
+        // 只返回 schema 本身。曾经顺手把键名也返回成元组，属性值成了 ["project", {…}] 这样的数组——
+        // 不是合法的 JSON Schema，校验严格的服务商（DeepSeek）会拒掉整个请求（有单测逐个工具校验）
+        let ownership = |what: &str| json!({"type": "string", "maxLength": 200, "description": what});
+        let namespace = json!({"type": "string", "description": "命名空间（项目/租户）"});
+        let time_bound = json!({"type": "string", "description": "2026-12-01 或完整时间戳；按库里存的 UTC 时间比较，before 含当天"});
+
+        #[allow(unused_mut)]
+        let mut tools = vec![
+            Tool::new(
+                "store_memory",
+                format!("存一条新记忆。content 单条上限 10000 字符（超长截断）。category 只能是标准分类（{names}）：没传或传了别的值 → 归入 uncategorized，别名（如 运维待办 / 部署 / 资产清单）→ 自动归入对应标准分类，后两种情况返回里带 warnings 写明实际落的分类。归属不要塞进 category：namespace = 项目/租户（检索隔离的单位，缺省 default）；project / owner / scope = 属于哪个项目、谁负责、哪一块，可被 search_text / list_memories / bulk_update_memory 按条件过滤。tags = 标签。经本机代理调用是先受理后落库：返回 memory_id 即已受理（status=stored 不代表已落库，通常 1 秒内生效，以 get_memory 回读为准）。memory_id 仅供代理写缓冲层注入，客户端无需传"),
+                schema(json!({"type":"object","properties":{"content":{"type":"string","maxLength":10000,"description":"记忆正文，单条上限 10000 字符，超长截断"},"namespace":namespace,"category":category,"tags":{"type":"array","items":{"type":"string"},"description":"标签"},"importance":{"type":"number","description":"重要度 0~1，缺省 0.5"},"project":ownership("归属：属于哪个项目/系统，如 appoint、103"),"owner":ownership("归属：谁负责（人/团队）"),"scope":ownership("归属：范围内的哪一块（模块/环境）"),"memory_id":{"type":"string","description":"可选，代理写缓冲层注入的预生成 UUID；直连客户端无需传"}},"required":["content"]})),
+            ),
+            Tool::new(
+                "search_memory",
+                "语义相似度检索（按相似度排序，中文友好）。生产环境用的是字符 bigram 伪嵌入——衡量的是字面重合度，同义改写召回弱，相似度数值普遍偏低（0.2 上下）属正常。top-k 不是穷举：宽主题把 top_k 调到 20+，并换几组关键词分别查。查询串在某条记忆里整串出现时，该条标 match=literal 排在最前，其余 match=semantic；查询嵌入失败时退化为纯字面命中，不报错。过滤参数（都可选）：namespace、category、project、owner、tag、min_importance。查 IP / UUID / 主机名 / 报错原文 / 路径这类确切字面量用 search_text；按条件翻看某类记忆用 list_memories",
+                schema(json!({"type":"object","properties":{"query":{"type":"string","description":"查询串；空串 = 按时间倒序返回"},"namespace":namespace,"top_k":{"type":"integer","description":"返回条数上限，默认 10、最大 200；宽主题检索建议 20+"},"category":category_filter,"categories":categories_filter,"project":{"type":"string","description":"只看归属该项目（project 字段整串相等，大小写不敏感）"},"owner":{"type":"string","description":"只看该负责人的"},"tag":{"type":"string","description":"只看带该标签的"},"min_importance":{"type":"number","description":"重要度下限"}},"required":["query"]})),
+            ),
+            Tool::new(
+                "search_text",
+                "字面子串检索（大小写不敏感，匹配正文和摘要），毫秒级、不漏检。适合 IP、UUID、主机名、错误码、路径、人名这类确切字面量。query 整串作为一个子串匹配、不拆词：一次查一个确切的词；字面不同的同义写法查不到，这类需求用 search_memory。返回 match_count（命中次数）和 snippet（命中处上下文），按命中次数降序。过滤参数（都可选）：namespace、category、categories、project、owner、tag",
+                schema(json!({"type":"object","properties":{"query":{"type":"string","description":"要查找的字面量（子串，大小写不敏感）"},"namespace":namespace,"category":category_filter,"categories":categories_filter,"project":{"type":"string"},"owner":{"type":"string"},"tag":{"type":"string"},"limit":{"type":"integer","description":"返回条数上限，默认 20，最大 200"}},"required":["query"]})),
+            ),
+            Tool::new(
+                "update_memory",
+                "更新一条记忆。memory_id 必须是完整 36 位 UUID（不支持前缀）。只传需要改的字段，至少传一个：content（同样受 10000 字符上限，超长截断，改了会重新计算向量）/ importance / category / tags / project / owner / scope。category 只能是标准分类（规则同 store_memory）：别名自动归并，其它值归入 uncategorized，返回的 warnings 会说明。project / owner / scope 传空串 \"\" 表示清空。经本机代理调用时返回 {status: queued}：已受理、后台落库（通常 1 秒内生效），以 get_memory 回读为准。要改多条用 bulk_update_memory / merge_category",
+                schema(json!({"type":"object","properties":{"memory_id":{"type":"string","description":"完整 36 位 UUID，不支持前缀"},"content":{"type":"string","maxLength":10000,"description":"更新后的正文"},"importance":{"type":"number"},"category":category,"tags":{"type":"array","items":{"type":"string"},"description":"整体替换标签"},"project":{"type":"string","maxLength":200,"description":"归属项目；传空串清空"},"owner":{"type":"string","maxLength":200,"description":"负责人；传空串清空"},"scope":{"type":"string","maxLength":200,"description":"范围（模块/环境）；传空串清空"}},"required":["memory_id"]})),
+            ),
+            Tool::new("get_memory", "按 ID 取一条记忆的全文和全部元数据（namespace / category / tags / project / owner / scope / importance / created_at / updated_at）。memory_id 必须是完整的 36 位 UUID（如 ffc45dfb-d812-40fa-bd6f-0c2c56315888）；不支持短前缀/片段匹配，传短 ID 会返回 not_found。完整 ID 以 store/search/list 的返回为准。刚 store 的记忆可能还没落库（经代理调用是异步的），此时返回 not_found，稍后重试", schema(json!({"type":"object","properties":{"memory_id":{"type":"string","description":"完整 36 位 UUID，不支持前缀"}},"required":["memory_id"]}))),
+            Tool::new("delete_memory", "Delete a memory by ID（完整 36 位 UUID，不支持前缀）. 经本机代理调用时返回 {status: queued}（已受理、后台落库）。清理低价值记忆的推荐流程：1) list_categories / get_memory_stats 看总量和分类分布；2) list_memories 按 category / 时间分批浏览，每条带 importance、tags、updated_at，便于识别过旧低价值记录；3) 对确认无用的记忆逐条 delete_memory。保留策略：importance>=0.9 的关键决策/安全/架构记忆保留；0.7–0.9 的按时效性判断；<0.7 且长期未更新的可优先清理", schema(json!({"type":"object","properties":{"memory_id":{"type":"string","description":"完整 36 位 UUID，不支持前缀"}},"required":["memory_id"]}))),
+            Tool::new(
+                "list_memories",
+                "按条件翻看记忆（不做相似度），创建时间倒序分页，纯内存毫秒级。不带 namespace = 全部命名空间（与 get_memory_stats 同口径），返回里的 by_namespace 给出当前过滤条件下各命名空间的条数。每条返回完整元数据：id / namespace / category / tags / summary / project / owner / scope / importance / created_at / updated_at；content 只给前 200 字（content_truncated 标明是否截断），全文用 get_memory。过滤参数都可选：namespace、category、categories、project、owner、tag、min_importance、created_after / created_before、updated_after / updated_before。total = 当前条件下的总条数。limit 默认 20、上限 200。适合：复核某类记忆、清理低价值记忆、按归属梳理一个项目的记忆",
+                schema(json!({"type":"object","properties":{"namespace":namespace,"limit":{"type":"integer","description":"每页条数，默认 20，最大 200"},"offset":{"type":"integer","description":"偏移，默认 0"},"category":category_filter,"categories":categories_filter,"project":{"type":"string"},"owner":{"type":"string"},"tag":{"type":"string"},"min_importance":{"type":"number"},"created_after":time_bound,"created_before":time_bound,"updated_after":time_bound,"updated_before":time_bound}})),
+            ),
+            Tool::new(
+                "get_memory_stats",
+                "全库统计，纯内存毫秒级：total_memories、by_category（各分类条数）、by_namespace（各命名空间条数）、namespaces（已登记的命名空间）、unconsolidated_count、vector_count（有向量的条数）、with_ownership（填了 project/owner/scope 的条数），以及诊断信息 snapshot（内存快照状态）和 embedding（当前嵌入方式）。不带 namespace = 全库；带了只统计该命名空间（all_namespaces_total 仍是全库数）。读工具全部走内存快照：排查「检索慢 / 超时」先看 snapshot，loaded=false 或 reloading=true 说明刚重启或在重载",
+                schema(json!({"type":"object","properties":{"namespace":namespace}})),
+            ),
+            Tool::new(
+                "list_categories",
+                "分类体检，纯内存：standard（每个标准分类的说明、条数、最近使用时间）、uncategorized 条数、non_standard（库里现存但不在标准里的分类：条数、是否只有一条、写入时会不会被别名自动归并）、aliases（别名表）、recent_changes（最近的分类变更：谁、何时、把哪条从什么改成什么）。写入时 category 不受控的来源会不断产生 uncategorized——用它发现漂移，再用 merge_category / bulk_update_memory 归并。可选 namespace 只看该命名空间",
+                schema(json!({"type":"object","properties":{"namespace":namespace,"recent_changes":{"type":"integer","description":"返回最近多少条分类变更，默认 20"}}})),
+            ),
+            Tool::new(
+                "bulk_update_memory",
+                "批量修改一组记忆的分类 / 归属（代替几十次 update_memory）。目标二选一：memory_ids（ID 数组，最多 2000 个）或 filter（命中该条件的全部记忆）。要改的字段：category（必须是标准分类，别名可）、project / owner / scope（传 \"\" 清空）。先带 dry_run=true 预演：返回命中条数、分类迁移汇总 moves（从哪个分类、多少条）、样例 ID，不改数据。确认后去掉 dry_run：立即返回 job_id，后台一次事务落库，用 get_job_status 查最终结果（updated / missing / error）。分类变化逐条记审计（list_categories 的 recent_changes 可查）。本工具同步转发、不经代理写队列：后端不可达时直接报错，不会入队重放",
+                schema(json!({"type":"object","properties":{"memory_ids":{"type":"array","items":{"type":"string"},"description":"要点名的记忆 ID（完整 UUID），与 filter 二选一"},"filter":{"type":"object","description":"按条件命中要改的记忆，与 memory_ids 二选一","properties":{"namespace":{"type":"string"},"category":{"type":"string"},"categories":{"type":"array","items":{"type":"string"}},"project":{"type":"string"},"owner":{"type":"string"},"tag":{"type":"string"},"created_after":time_bound,"created_before":time_bound,"updated_after":time_bound,"updated_before":time_bound}},"category":category,"project":{"type":"string","maxLength":200,"description":"归属项目；传空串清空"},"owner":{"type":"string","maxLength":200,"description":"负责人；传空串清空"},"scope":{"type":"string","maxLength":200,"description":"范围（模块/环境）；传空串清空"},"dry_run":{"type":"boolean","description":"true 只预演，不改数据"}}})),
+            ),
+            Tool::new(
+                "merge_category",
+                "把一个分类整体并入标准分类（bulk_update_memory 的快捷方式），用于归并历史遗留分类：如 source=运维待办 → target=todo。source 不必是标准分类，target 必须是。可选 namespace 只并该命名空间。dry_run=true 只预演（返回命中条数与样例 ID）。执行后立即返回 job_id，用 get_job_status 查结果。分类变化逐条记审计",
+                schema(json!({"type":"object","properties":{"source":{"type":"string","description":"要被并入的分类名（库里现存的任意分类）"},"target":{"type":"string","description":format!("并入的标准分类：{names}")},"namespace":namespace,"dry_run":{"type":"boolean","description":"true 只预演，不改数据"}},"required":["source","target"]})),
+            ),
+            Tool::new(
+                "get_job_status",
+                "查 bulk_update_memory / merge_category 的执行结果。传 job_id 查单个：status（running / done / failed）、outcome（matched / updated / category_changed / missing）、error、moves（分类迁移汇总）、source（谁发起的）；不传则列最近 20 个任务。任务记录只在服务端内存里（保留最近 200 个，重启即清）",
+                schema(json!({"type":"object","properties":{"job_id":{"type":"string","description":"批量任务 ID；不传 = 列出最近的任务"}}})),
+            ),
+        ];
+
+        #[cfg(feature = "graph")]
+        if self.graph.is_some() {
+            tools.extend([
+                Tool::new("graph_create_entity", "Create a knowledge graph entity (label 可任意扩展：预设外 label 首次写入自动建表，属性键自动加列，值统一按字符串存储；label 须为 [A-Za-z_][A-Za-z0-9_]* 标识符)", schema(json!({"type":"object","properties":{"label":{"type":"string","pattern":"^[A-Za-z_][A-Za-z0-9_]*$"},"name":{"type":"string"},"properties":{"type":"object","description":"任意键值对，值按字符串存储","additionalProperties":true}},"required":["label","name"]}))),
+                Tool::new("graph_get_entity", "Get a graph entity", schema(json!({"type":"object","properties":{"label":{"type":"string"},"name":{"type":"string"}},"required":["label","name"]}))),
+                Tool::new("graph_list_entities", "List entities", schema(json!({"type":"object","properties":{"label":{"type":"string"},"limit":{"type":"integer"}},"required":["label"]}))),
+                Tool::new("graph_delete_entity", "Delete a graph entity", schema(json!({"type":"object","properties":{"label":{"type":"string"},"name":{"type":"string"}},"required":["label","name"]}))),
+                Tool::new("graph_create_relation", "Create a relation", schema(json!({"type":"object","properties":{"relation":{"type":"string"},"source_label":{"type":"string"},"source_name":{"type":"string"},"target_label":{"type":"string"},"target_name":{"type":"string"}},"required":["relation","source_label","source_name","target_label","target_name"]}))),
+                Tool::new("graph_link_memory", "Link entity to memory", schema(json!({"type":"object","properties":{"entity_label":{"type":"string"},"entity_name":{"type":"string"},"memory_id":{"type":"string"},"content_preview":{"type":"string"}},"required":["entity_label","entity_name","memory_id"]}))),
+                Tool::new("graph_get_related_memories", "Get memory IDs linked to an entity", schema(json!({"type":"object","properties":{"label":{"type":"string"},"name":{"type":"string"}},"required":["label","name"]}))),
+                Tool::new("graph_query", "Execute read-only Cypher", schema(json!({"type":"object","properties":{"cypher":{"type":"string"}},"required":["cypher"]}))),
+                Tool::new("graph_aggregate", "Aggregate by property", schema(json!({"type":"object","properties":{"label":{"type":"string"},"group_by":{"type":"string"}},"required":["label","group_by"]}))),
+                Tool::new("graph_stats", "Get graph statistics", schema(json!({"type":"object"}))),
+                Tool::new("graph_checkpoint", "Manually trigger Kùzu CHECKPOINT", schema(json!({"type":"object"}))),
+            ]);
+        }
+
+        tools
     }
 }
 
@@ -2006,5 +2015,66 @@ mod tests {
         assert_eq!(caller_from_meta(Some(&meta)), "huimei-his");
         let meta = json!({"io.modelcontextprotocol/clientInfo": {"name": "astudio"}});
         assert_eq!(caller_from_meta(Some(&meta)), "astudio");
+    }
+
+    /// 2026-12-23 的事故形态：某个属性的 schema 不是对象（当时 store_memory 的归属字段被写成了
+    /// `["project", {…}]`），校验严格的服务商（DeepSeek）拒掉了整个请求，那个会话的工具全用不了。
+    /// 每个工具的 inputSchema 都必须是结构合法的 JSON Schema。
+    #[test]
+    fn every_tool_input_schema_is_a_valid_json_schema() {
+        const TYPES: [&str; 7] = ["null", "boolean", "object", "array", "number", "integer", "string"];
+
+        fn assert_schema(node: &Value, path: &str) {
+            match node {
+                Value::Bool(_) => {}
+                Value::Object(o) => match o.get("type") {
+                    None => {}
+                    Some(Value::String(t)) => assert!(TYPES.contains(&t.as_str()), "{path}: type {t}"),
+                    Some(Value::Array(ts)) => {
+                        for t in ts {
+                            assert!(
+                                t.as_str().is_some_and(|t| TYPES.contains(&t)),
+                                "{path}: type 数组里有 {t}"
+                            );
+                        }
+                    }
+                    Some(other) => panic!("{path}: type 必须是字符串或数组，实际是 {other}"),
+                },
+                other => panic!("{path}: schema 必须是对象或布尔，实际是 {other}"),
+            }
+            let Value::Object(o) = node else { return };
+            match o.get("properties") {
+                None | Some(Value::Null) => {}
+                Some(Value::Object(props)) => {
+                    for (key, v) in props {
+                        assert!(
+                            v.is_object() || v.is_boolean(),
+                            "{path}.properties[{key}] 必须是 schema 对象，实际是 {v}"
+                        );
+                        assert_schema(v, &format!("{path}.properties[{key}]"));
+                    }
+                }
+                Some(other) => panic!("{path}.properties 必须是对象，实际是 {other}"),
+            }
+            if let Some(items) = o.get("items") {
+                assert!(items.is_object() || items.is_boolean(), "{path}.items 必须是 schema：{items}");
+                assert_schema(items, &format!("{path}.items"));
+            }
+            if let Some(Value::Array(required)) = o.get("required") {
+                let props = o.get("properties").and_then(Value::as_object);
+                for r in required {
+                    let name = r.as_str().unwrap_or_else(|| panic!("{path}: required 里不是字符串：{r}"));
+                    assert!(props.is_some_and(|p| p.contains_key(name)), "{path}: required 里的 {name} 不在 properties 里");
+                }
+            }
+        }
+
+        let tools = test_handler().handler.tool_list();
+        assert_eq!(tools.len(), 12, "记忆工具 12 个");
+        for tool in &tools {
+            let schema = Value::Object((*tool.input_schema).clone());
+            assert_eq!(schema["type"], "object", "{}", tool.name);
+            assert_schema(&schema, &tool.name);
+        }
     }
 }

@@ -1,6 +1,6 @@
 # 本机开发/运维须知（agent-memory-rs）
 
-> 适用于在本机（Windows）这个仓库里工作的所有人和 agent。最后更新：2026-12-22。
+> 适用于在本机（Windows）这个仓库里工作的所有人和 agent。最后更新：2026-12-23。
 
 ## 1. 铁律：本机只跑代理，不跑本地服务
 
@@ -83,6 +83,13 @@ EOF
 历史：12-17 把检索算法搬进内存后，请求路径上还残留两处 SQL——统计里的 `count_vectors()`，以及每次读快照前
 用主连接查的 `PRAGMA data_version`——都要占主连接。12-22 实测一条冷缓存下的 COUNT 让并发的 `search_text`
 等了 50.9s、`search_memory` 22.9s。12-22 版把统计改走快照、外部直写探测挪到后台巡检，读请求不再和任何 SQL 抢锁。
+
+### 客户端报 `Invalid schema for function 'mcp__agent-memory__…'` 怎么看
+
+这是服务端给的工具 schema 不合法，校验严格的模型服务商（DeepSeek 等）会拒掉**整个请求**，那个会话的工具全用不了；
+宽容的服务商不报错，所以「我这边能用」不代表没问题。2026-12-23 出过一次（见仓库 `CHANGELOG.md`）。
+改动 `list_tools` 里的 schema 后，除了单测（`every_tool_input_schema_is_a_valid_json_schema`），
+还要对线上 `tools/list` 的结果做一次元模式校验，别只看工具数量和描述文字。
 
 ## 4. 出现了本地独有数据：同步到 104
 

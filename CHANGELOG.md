@@ -1,5 +1,32 @@
 # 修改记录（agent-memory-rs）
 
+## 2026-12-23 — 修复：store_memory 的入参 schema 不合法，严格的模型服务商会拒掉整个请求
+
+### 现象
+
+12-22 版上线后，用 DeepSeek 的会话报
+`Invalid schema for function 'mcp__agent-memory__store_memory': at '/properties/owner' … is not of types "boolean", "object"`，
+`Turn execution failed`——服务商校验工具 schema 时直接拒掉请求，那个会话的工具全部用不了。
+宽容的服务商（包括当时做上线验证用的）不报错，所以没被发现。
+
+### 根因
+
+`list_tools` 里生成归属字段 schema 的闭包多返回了键名（返回 `(键名, schema)` 元组），被原样放进 JSON，
+`store_memory` 的 `project` / `owner` / `scope` 三个属性成了 `["project", {…}]` 这样的数组，不是合法的 JSON Schema。
+上线验证只核对了工具数量和描述文字，没有校验 schema 本身。
+
+### 改动
+
+- 闭包只返回 schema；工具清单抽成 `MemoryHandler::tool_list()`，便于单测。
+- 新增单测 `every_tool_input_schema_is_a_valid_json_schema`：逐个工具检查 inputSchema 的结构
+  （属性必须是对象或布尔、`type` 合法、`items` 是 schema、`required` 都在 `properties` 里）。
+  先对着没修的代码跑，确认它抓得到这次的问题，再修。
+- 部署后验证增加一步：拉线上 `tools/list`，结构检查，再用 `jsonschema` 按 Draft 2020-12 元模式校验全部工具。
+
+### 验证
+
+线上 12 个工具全部通过 Draft 2020-12 元模式校验（其余 11 个原本就合法）。
+
 ## 2026-12-22 — 分类治理（标准分类 / 归属字段 / 批量归并）+ 读路径彻底去 SQL
 
 ### 背景
