@@ -1,5 +1,94 @@
 # 修改记录（agent-memory-rs）
 
+## 2026-12-22 — 分类治理（标准分类 / 归属字段 / 批量归并）+ 读路径彻底去 SQL
+
+### 背景
+
+- `category` 是自由文本，工具层没有任何约束：生产库长出了 **79 个分类**（中英文混杂、同义、单条一类，
+  `mediatools` 这种命名空间名也被当成分类），统计和清理都无从下手；归属（属于哪个项目、谁负责）
+  混在 category 和正文里，没法按归属检索。
+- 复查 12-17 的修复时发现一处没做干净：读工具虽然只在内存快照上算，但**请求路径上还残留两处 SQL**——
+  `get_memory_stats` 里的 `count_vectors()`，以及每次取快照前用主连接查的 `PRAGMA data_version`。
+  两者都要占主连接，一条冷缓存下的 COUNT 就能让并发的 `search_text` 等到 50.9s、`search_memory` 22.9s、
+  `list_memories` 11s（12-22 上午实测，当时 104 swap 占用 26.6G）。12-17 记的「与 page cache 冷热无关」
+  只对检索算法成立，对整个请求路径不成立，这次一并纠正。
+
+### 改动
+
+**分类治理**
+
+1. **标准分类 + 兜底 + 别名**（`src/categories.rs`）：`project` / `security` / `asset` / `reference` / `protocol` /
+   `change` / `bugfix` / `feature` / `todo` / `ops` / `report` / `daily-summary` / `meeting-minutes`，共 13 个
+   （上线时是 10 个；同日按负责人要求追加 `bugfix` / `feature` / `protocol`——huimei-his 的收尾汇总规则在用它们）。
+   写入时没传或不认识的值 → `uncategorized`；`部署`、`运维待办` 这类无歧义的别名自动归并。
+   两种情况都在返回的 `warnings` 里说明实际落的分类。`fact` 含义有歧义，不做映射。
+2. **归属字段** `project` / `owner` / `scope`：与分类分离；老库启动时自动补列（`ALTER TABLE ADD COLUMN`）。
+3. **`list_memories`**：不带 `namespace` = 全部命名空间（原来默认 `default`，和 `get_memory_stats` 口径不一致）；
+   每条返回完整元数据（tags / summary / project / owner / scope / updated_at，正文给前 200 字）；
+   支持 `category` / `categories`、`project`、`owner`、`tag`、`min_importance`、创建 / 更新时间界组合过滤；
+   `total` 改为命中数，另给 `namespace_total` 和 `by_namespace`。
+4. **`get_memory_stats`** 增加 `by_namespace`（各命名空间条数）和 `with_ownership`。
+5. **新工具**：`list_categories`（标准分类使用情况、库里现存的非标准分类、别名表、最近的分类变更）、
+   `bulk_update_memory`（按 `memory_ids` 或 `filter` 批量改分类 / 归属，`dry_run` 预演）、
+   `merge_category`（历史分类整体并入标准分类）、`get_job_status`（查批量任务结果）。
+   批量操作先返回 `job_id`、后台一次事务落库，**同步转发、不进代理写队列**。
+6. **审计**：每次分类变更记入 `category_audit` 表（含来源：工具名 + 调用方），进程内另留最近 200 条供 `list_categories` 回看。
+7. **代理**：写请求是先 ACK 后转发的，服务端的 `warnings` 到不了调用方，所以代理 ACK 用同一套归一规则，
+   `category` 回显实际落的分类并带 `warnings`（`update_memory` 给 `category_applied`）。代理与服务端要一起升级。
+8. **工具描述**全部重写：分类规则、归属字段、过滤参数、异步落库语义、各工具的适用场景。
+
+**读路径**
+
+- 读工具（get / list / stats / search / 资源）**只读内存快照，请求路径上没有任何 SQL**；
+  写入放阻塞线程池，不占 tokio 工作线程。
+- 外部直写探测（`PRAGMA data_version`）从请求路径挪到后台巡检（2 秒一次）；重载复核版本号时先读版本再拿快照锁。
+- 时间过滤改为按解析后的时间比较：只写到日的上界含当天，`Z` 与 `+00:00` 两种写法都认
+  （按字符串比较时 `+` 排在 `Z` 前，同一时刻会被判成不满足）。
+
+### 验证
+
+`cargo test` 29 项通过。这一轮有三个问题是被验证拦住的，都写了对应的单测或说明：
+
+| 问题 | 怎么发现的 | 后果（若未拦住） |
+|---|---|---|
+| `load_all` 按列序号取向量，加归属列后序号后移，读成了 `scope` 列 | 单测（`vector_count` 为 0） | 快照里所有向量为空，语义检索一条都搜不出 |
+| 任务表放在 `MemoryHandler` 里，而 HTTP 模式每个会话各有一个 handler | 线上验证（`get_job_status` 查不到任务） | 批量操作执行了，但结果永远查不到 |
+| 调用方标识读的是 `CallToolRequestParams.meta`，而 rmcp 会把 `params._meta` 剥离到 `RequestContext` | 线上验证（用真实客户端调用，来源恒为 `unknown`） | 审计里记不了是谁改的分类 |
+
+部署（最终镜像 `74d7c19add1f`；上线过程共迭代 5 版：三处问题各修一次、追加三个分类一次）：动容器前先做在线备份
+`104:/root/agent-memory-backup-20261222-precategory.db`（3623 条）；容器启动后约 130ms 加载完快照，
+内存占用 37MB；回滚标签 `agent-memory-server:prev-20261218`。
+本机代理同步换成新版——这张分类表同时编在服务端和代理里，两边必须一致（旧 exe 留作
+`agent-memory-proxy.exe.prev-20261012` / `.prev-20261222`）。追加三个分类后复验：`bugfix` / `Feature` / `protocol`
+写入经代理 ACK 原样回显、无 warnings，落库分类一致。
+
+线上经本机代理实测（VERIFY-OK，全部断言通过；`n=30`，`search_text` 为 50）：
+
+| 调用 | 中位 | 最大 |
+|---|---|---|
+| `get_memory_stats` | 5.0ms | 19.0ms |
+| `list_memories`（limit 50） | 5.0ms | 23.5ms |
+| `list_categories` | 4.5ms | 10.0ms |
+| `search_text` | 5.3ms | 26.0ms |
+| `search_memory` | 16.1ms | 34.2ms |
+
+（同一台机器上另外两轮实测中位 5~22ms、最大 50ms，差别来自当时宿主机负载。）统计 + 列表 + 两种检索
+4 路并发，最慢一次不到 100ms。写路径逐项确认：代理 ACK 对 `category: "fact"` 回显 `uncategorized`
+并带 warnings；`update_memory` 传「运维待办」归入 `todo`；按 `project` 过滤的检索生效；批量改分类落库、
+任务可查、审计记上了来源——用 ZCode 自己的连接改分类，审计里是 `update_memory via zcode@agent-memory-rs`
+（裸 HTTP 客户端不带 `_meta`，记为 `unknown`）；`dry_run` 不改数据；目标分类不标准时批量请求被拒绝。
+
+### 没做的
+
+- **存量数据只归并了一部分**：上线时生产库有 69 个非标准分类 / 500 条。同日按负责人要求做了两件事——
+  把其中只有一条的 32 个按正文内容逐条归入标准分类（审计来源
+  `bulk_update_memory via zcode-script@reclass-singletons-20261222`，可按条回滚）；把 `bugfix` / `feature` / `protocol`
+  加为标准分类（存量 52 + 45 条随之不再是「非标准」）。剩余 **35 个 / 371 条**（`fact` 111、`deployment` 47、
+  `finding` 30、`mediatools` 23 …）的映射关系仍要人定，工具已备好（`list_categories` 看现状 → `merge_category`
+  先 `dry_run` 再执行）。在那之前，仍按 `fact` 等旧分类写入的客户端会落到 `uncategorized`。
+- 代理层没有给既有的排队写工具（`update_memory` / `delete_memory`）补「查最终落库结果」的接口；没有做定时审计。
+- `--features graph` 的构建在本机没法编译检查（kuzu 需要 MSVC，本机只有 mingw）；图谱分支的改动是把原代码原样挪进了新的位置。
+
 ## 2026-12-17 — 检索常驻内存：宿主机内存压力下 search_memory 不再读盘
 
 ### 现象

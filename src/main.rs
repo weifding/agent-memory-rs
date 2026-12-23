@@ -7,7 +7,7 @@ use std::sync::Arc;
 use tracing_subscriber::EnvFilter;
 
 use agent_memory_server::config;
-use agent_memory_server::server::MemoryHandler;
+use agent_memory_server::server::{JobStore, MemoryHandler, SharedJobs};
 use agent_memory_server::storage::SQLiteStorage;
 
 #[derive(Parser, Debug)]
@@ -62,6 +62,9 @@ async fn main() -> Result<()> {
     // 检索快照预热：后台把全部记忆读进内存，之后的检索不读盘。
     // 放在 embedding::setup 之后——向量空间变化时的存量重嵌会改写向量，先让它写完。
     storage.warm_snapshot();
+    // 后台巡检外部直写：别的进程改了库（如同步脚本直写 104）就重载快照。
+    // 探测要占主连接，只能在后台做——它曾在请求路径上，一条慢 SQL 就能让检索跟着堵几十秒。
+    storage.start_snapshot_watcher(std::time::Duration::from_secs(2));
 
     // 图谱初始化（仅在启用 graph feature 且配置开启时）
     #[cfg(feature = "graph")]
@@ -80,7 +83,15 @@ async fn main() -> Result<()> {
     #[cfg(not(feature = "graph"))]
     let graph: Option<Arc<()>> = None;
 
-    let handler = MemoryHandler::new(storage.clone(), graph.clone(), embedding.clone(), config.clone());
+    // 批量任务表：进程里只有这一份，传给之后创建的每个 MemoryHandler
+    let jobs: SharedJobs = Arc::new(std::sync::Mutex::new(JobStore::default()));
+    let handler = MemoryHandler::new(
+        storage.clone(),
+        graph.clone(),
+        embedding.clone(),
+        config.clone(),
+        jobs.clone(),
+    );
 
     // 周期性 WAL checkpoint：WAL 模式下数据先写 WAL 文件，checkpoint 才合并进主库。
     // 容器环境若从不主动 checkpoint，最新数据长期只存在于 WAL——卷意外即全灭。
@@ -209,11 +220,12 @@ async fn main() -> Result<()> {
             }
 
             // 每个 HTTP 会话由 service_factory 创建独立的 MemoryHandler；
-            // Storage/GraphDB/EmbeddingClient 通过 Arc 共享（Kùzu 保持单进程单连接）
+            // Storage/GraphDB/EmbeddingClient/任务表 通过 Arc 共享（Kùzu 保持单进程单连接）
             let factory_storage = storage.clone();
             let factory_graph = graph.clone();
             let factory_embedding = embedding.clone();
             let factory_config = config.clone();
+            let factory_jobs = jobs.clone();
             let service = StreamableHttpService::new(
                 move || {
                     Ok(MemoryHandler::new(
@@ -221,6 +233,7 @@ async fn main() -> Result<()> {
                         factory_graph.clone(),
                         factory_embedding.clone(),
                         factory_config.clone(),
+                        factory_jobs.clone(),
                     ))
                 },
                 std::sync::Arc::new(LocalSessionManager::default()),

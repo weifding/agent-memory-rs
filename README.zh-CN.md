@@ -254,18 +254,35 @@ python3 ../bench_python.py
 
 ## MCP 工具列表
 
-### 记忆工具（8 个）
+### 记忆工具（12 个）
 
 | 工具 | 说明 |
 |------|------|
-| `store_memory` | 存储新记忆（content 上限 10000 字符，超长截断；自动抽取实体入图谱） |
-| `search_memory` | 向量语义搜索（中文友好）。字面命中始终前置并标 `match: literal`；嵌入失败自动降级为字面检索；日志带 `embed_ms`/`db_ms` |
-| `search_text` | 字面子串检索（大小写不敏感，正文+摘要），返回 `match_count` 与 `snippet`。IP/UUID/主机名/错误码等用它——不走向量、毫秒级 |
-| `get_memory` | 获取单条记忆 |
-| `update_memory` | 更新记忆（content 变更自动重嵌入） |
+| `store_memory` | 存储新记忆（content 上限 10000 字符，超长截断；自动抽取实体入图谱）。`category` 只能是标准分类：没传或不认识的值归入 `uncategorized`，无歧义的别名自动归并，两种情况都在 `warnings` 里说明。归属用 `namespace` + `project` / `owner` / `scope` 表达；`tags` 可过滤 |
+| `search_memory` | 向量语义搜索（中文友好）。字面命中始终前置并标 `match: literal`；嵌入失败自动降级为字面检索；日志带 `embed_ms`/`db_ms`。可按 `namespace`、`category`/`categories`、`project`、`owner`、`tag`、`min_importance` 过滤 |
+| `search_text` | 字面子串检索（大小写不敏感，正文+摘要），返回 `match_count` 与 `snippet`。IP/UUID/主机名/错误码等用它——不走向量、毫秒级。过滤参数同 `search_memory` |
+| `get_memory` | 获取单条记忆的全文和全部元数据 |
+| `update_memory` | 更新记忆：`content`（自动重嵌入）、`importance`、`category`（规则同 `store_memory`）、`tags`、`project` / `owner` / `scope`（传空串清空） |
 | `delete_memory` | 删除记忆（联动清理图谱 MemoryRef） |
-| `list_memories` | 列出记忆（分页/过滤） |
-| `get_memory_stats` | 统计信息 |
+| `list_memories` | 按创建时间倒序列出记忆，每条带完整元数据（`content` 只给前 200 字）。**不带 `namespace` = 全部命名空间。** 可按 `category`/`categories`、`project`、`owner`、`tag`、`min_importance`、`created_after/before`、`updated_after/before` 过滤；返回 `total`（命中数）和 `by_namespace` |
+| `get_memory_stats` | 统计信息（纯内存快照）：总量、`by_category`、`by_namespace`、`vector_count`、`with_ownership`，以及快照 / 嵌入方式的诊断信息 |
+| `list_categories` | 分类体检：各标准分类的条数、库里现存的非标准分类、`uncategorized` 条数、别名表、最近的分类变更 |
+| `bulk_update_memory` | 批量修改一组记忆的 `category` / `project` / `owner` / `scope`，目标用 `memory_ids` 点名或按 `filter` 命中；`dry_run` 先预演；落库在后台任务里执行 |
+| `merge_category` | 把一个（历史遗留）分类整体并入标准分类；支持 `dry_run`；后台任务 |
+| `get_job_status` | 查 `bulk_update_memory` / `merge_category` 的执行结果 |
+
+#### 分类与归属
+
+`category` 表示「这条记忆是什么类型的信息」，不表示归属。写入时只接受标准分类：
+`project`、`security`、`asset`、`reference`、`protocol`、`change`、`bugfix`、`feature`、`todo`、`ops`、
+`report`、`daily-summary`、`meeting-minutes`。其它值一律落到 `uncategorized`（`部署` → `change` 这类无歧义的别名会自动归并），
+并在返回里用 `warnings` 写明实际落的分类。归属用 `namespace` 加可选的 `project` / `owner` / `scope`
+表达，读工具都能按它们过滤。每次分类变更都记入 `category_audit` 表，最近的变更可在
+`list_categories` 里看到。存量数据不会被自动重新分类——要收敛历史分类，用 `merge_category`
+（先 `dry_run`）。
+
+读工具全部走常驻内存快照，请求路径上没有任何 SQL，主连接上的慢查询不会再堵住检索；
+写入走阻塞线程池，其它进程直写数据库由后台巡检发现后重载快照。
 
 ### 图谱工具（11 个，需 `--features graph` 且 `graph.enabled=true`）
 
@@ -358,7 +375,7 @@ stdio 备选（每个 DSH 会话拉起独立进程；嵌入模型反复冷加载
 - **前置条件**：8888 常驻服务在跑（`launchctl list | grep agent-memory`）；对外暴露需配置
   `AGENT_MEMORY_SERVER__AUTH_TOKEN` 并在 `headers` 带上 Bearer Token
 - **DSH 侧崩溃隔离**：MCP 插件异常不影响记忆服务；DSH 重连逻辑（默认 10 次退避重试）
-  覆盖服务重启窗口；`resources/list` 等 MCP 资源不被 DSH 桥接（核心能力全在 18 个工具里，无影响）
+  覆盖服务重启窗口；`resources/list` 等 MCP 资源不被 DSH 桥接（核心能力全在 tools 里：记忆工具 12 个，另有图谱工具 11 个，无影响）
 
 ## 配置示例
 

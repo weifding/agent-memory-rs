@@ -269,28 +269,44 @@ fn handle_write(
         None
     };
 
-    // 生成立即返回的响应
+    // 生成立即返回的响应。
+    // 分类归一与服务端用同一套规则（categories.rs）：写请求是先 ACK 后转发的，
+    // 服务端返回的 warnings 到不了客户端，所以实际落的分类和提示必须在这里给
     let result = match write_method {
         "store_memory" => {
             let memory_id = generated_id.unwrap_or_default();
             let namespace = arguments
                 .get("namespace")
                 .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
                 .unwrap_or("default");
-            let category = arguments
-                .get("category")
-                .and_then(|v| v.as_str())
-                .unwrap_or("fact");
-            serde_json::json!({
+            let decision = agent_memory_server::categories::normalize(
+                arguments.get("category").and_then(|v| v.as_str()),
+            );
+            let mut result = serde_json::json!({
                 "memory_id": memory_id,
                 "namespace": namespace,
-                "category": category,
+                "category": decision.category,
                 "status": "stored"
-            })
+            });
+            if let Some(warning) = decision.warning {
+                result["warnings"] = serde_json::json!([warning]);
+            }
+            result
         }
-        _ => {
-            serde_json::json!({"status": "queued"})
+        "update_memory" => {
+            let mut result = serde_json::json!({"status": "queued"});
+            if let Some(raw) = arguments.get("category").and_then(|v| v.as_str()) {
+                let decision = agent_memory_server::categories::normalize(Some(raw));
+                if let Some(warning) = decision.warning {
+                    result["category_applied"] = serde_json::json!(decision.category);
+                    result["warnings"] = serde_json::json!([warning]);
+                }
+            }
+            result
         }
+        _ => serde_json::json!({"status": "queued"}),
     };
 
     // 构建 JSON-RPC 成功响应。

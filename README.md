@@ -314,18 +314,39 @@ python3 ../bench_python.py
 
 ## MCP tools
 
-### Memory tools (8)
+### Memory tools (12)
 
 | Tool | Description |
-|------|------|
-| `store_memory` | Store a memory (content capped at 10,000 chars, truncated beyond; entities auto-extracted into the graph) |
-| `search_memory` | Semantic vector search (Chinese-friendly). Literal hits are always prepended with `match: "literal"`; if embedding fails it degrades to literal search instead of erroring; logs `embed_ms`/`db_ms` |
-| `search_text` | Literal substring search (case-insensitive, content + summary), returns `match_count` + `snippet`. Use for IPs/UUIDs/hostnames/error codes — no embedding, millisecond-level |
-| `get_memory` | Fetch one memory |
-| `update_memory` | Update a memory (content changes re-embed automatically) |
+|------|-------------|
+| `store_memory` | Store a memory (content capped at 10,000 chars, truncated beyond; entities auto-extracted into the graph). `category` must be a standard category — unknown or missing values land in `uncategorized`, unambiguous aliases are mapped, and both are reported in `warnings`. Ownership goes in `namespace` + `project` / `owner` / `scope`; `tags` are filterable |
+| `search_memory` | Semantic vector search (Chinese-friendly). Literal hits are always prepended with `match: "literal"`; if embedding fails it degrades to literal search instead of erroring; logs `embed_ms`/`db_ms`. Filters: `namespace`, `category`/`categories`, `project`, `owner`, `tag`, `min_importance` |
+| `search_text` | Literal substring search (case-insensitive, content + summary), returns `match_count` + `snippet`. Use for IPs/UUIDs/hostnames/error codes — no embedding, millisecond-level. Same filters as `search_memory` |
+| `get_memory` | Fetch one memory with full metadata |
+| `update_memory` | Update a memory: `content` (re-embedded automatically), `importance`, `category` (same rules as `store_memory`), `tags`, `project` / `owner` / `scope` (empty string clears) |
 | `delete_memory` | Delete a memory (also cleans the graph MemoryRef) |
-| `list_memories` | List memories (pagination/filtering) |
-| `get_memory_stats` | Statistics |
+| `list_memories` | List memories newest-first with full metadata (`content` is a 200-char preview). **No `namespace` = all namespaces.** Filters: `category`/`categories`, `project`, `owner`, `tag`, `min_importance`, `created_after/before`, `updated_after/before`. Returns `total` (matched count) and `by_namespace` |
+| `get_memory_stats` | Statistics from the in-memory snapshot: totals, `by_category`, `by_namespace`, `vector_count`, `with_ownership`, plus snapshot / embedding diagnostics |
+| `list_categories` | Category audit: standard categories with counts, non-standard categories still present in the data, `uncategorized` count, alias table, and the most recent category changes |
+| `bulk_update_memory` | Bulk-change `category` / `project` / `owner` / `scope` for memories picked by `memory_ids` or by `filter`; `dry_run` previews the impact; the write runs as a background job |
+| `merge_category` | Merge one (legacy) category into a standard category; `dry_run` supported; background job |
+| `get_job_status` | Result of `bulk_update_memory` / `merge_category` jobs |
+
+#### Categories and ownership
+
+`category` describes *what kind of information* a memory is, not who owns it. Only the standard
+categories are accepted on write: `project`, `security`, `asset`, `reference`, `protocol`, `change`,
+`bugfix`, `feature`, `todo`, `ops`, `report`, `daily-summary`, `meeting-minutes`. Anything else falls
+back to `uncategorized`
+(unambiguous aliases such as `部署` → `change` are mapped automatically) and the response carries
+`warnings` saying what was actually stored. Ownership is expressed with `namespace` plus the
+optional `project` / `owner` / `scope` fields, which the read tools can filter on. Every category
+change is recorded in the `category_audit` table; the latest entries are visible through
+`list_categories`. Existing data is never reclassified automatically — use `merge_category`
+(with `dry_run` first) to converge legacy categories.
+
+All read tools are served from a resident in-memory snapshot: the request path issues no SQL at
+all, so a slow query on the main connection cannot stall searches. Writes go through a blocking
+thread pool, and direct database writes by other processes are picked up by a background watcher.
 
 ### Graph tools (11; requires `--features graph` and `graph.enabled=true`)
 

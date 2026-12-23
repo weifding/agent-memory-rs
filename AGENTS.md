@@ -1,6 +1,6 @@
 # 本机开发/运维须知（agent-memory-rs）
 
-> 适用于在本机（Windows）这个仓库里工作的所有人和 agent。最后更新：2026-12-18。
+> 适用于在本机（Windows）这个仓库里工作的所有人和 agent。最后更新：2026-12-22。
 
 ## 1. 铁律：本机只跑代理，不跑本地服务
 
@@ -46,7 +46,7 @@
 | `curl -s -i http://127.0.0.1:8888/health` | `200` + `ok` | `404` |
 | `netstat -ano \| grep ':8888.*LISTENING'` | `0.0.0.0:8888` | `127.0.0.1:8888` |
 | `tasklist \| grep -i agent-memory` | 只有 1 个 `agent-memory-proxy.exe` | 出现 `agent-memory-server.exe` |
-| `get_memory_stats` 的 `total_memories` | 104 的量级（两千多条、二十多个 namespace） | 本地旧副本（两百多条、12 个 namespace） |
+| `get_memory_stats` 的 `total_memories` | 104 的量级（三千多条、近三十个 namespace） | 本地旧副本（两百多条、12 个 namespace） |
 
 `initialize` 响应区分不了：两边都是 `rmcp 3.2.0`。
 
@@ -66,18 +66,23 @@ EOF
 
 ### 检索超时（search_memory / search_text 超过 30s）怎么查
 
-检索只在内存快照上算，**不读盘、也没有「语义检索后端」**（生产没配 embedding，走的是字符 bigram
-伪嵌入，`embed_ms` 恒为 0）。所以检索慢只有两种可能，按顺序看：
+读工具（检索 / 列表 / 详情 / 统计 / 资源）**只读常驻内存的快照，请求路径上没有任何 SQL**，也没有
+「语义检索后端」（生产没配 embedding，走的是字符 bigram 伪嵌入，`embed_ms` 恒为 0）。所以检索慢只有两种可能，按顺序看：
 
 1. `get_memory_stats` → `snapshot`：`loaded=false` 或 `reloading=true` = 快照没就绪或在重载
    （刚重启、或外部进程直写数据库后）。此时检索会等首次加载，而加载要读一遍全库，
-   宿主机内存紧张时是分钟级。
+   宿主机内存紧张时是分钟级。`get_memory_stats` 自己也是毫秒级返回；它要是慢了，说明 8888 后面不是 12-22 之后的版本。
 2. `ssh root@192.168.25.104 "free -m"`：`buff/cache` 只剩几百 M、`Swap used` 十几 G = 104 整机
    内存被挤光，数据库页不在缓存里，任何读盘都极慢（2026-12-17：读 18MB 用了 60~200s）。
-   这不是记忆服务的问题，是 104 上 mediatools 那组容器把内存吃满了，要处理得从那边入手。
+   这只影响快照加载和写入落库，不影响已在内存里的检索。这不是记忆服务的问题，是 104 上 mediatools
+   那组容器把内存吃满了，要处理得从那边入手。
 
 分阶段耗时在 104 的服务端日志里：`docker logs agent-memory | grep memory::search`，
 看 `wait_ms`（等快照）/ `embed_ms` / `db_ms`（内存打分）/ `literal_ms`（字面扫描）。
+
+历史：12-17 把检索算法搬进内存后，请求路径上还残留两处 SQL——统计里的 `count_vectors()`，以及每次读快照前
+用主连接查的 `PRAGMA data_version`——都要占主连接。12-22 实测一条冷缓存下的 COUNT 让并发的 `search_text`
+等了 50.9s、`search_memory` 22.9s。12-22 版把统计改走快照、外部直写探测挪到后台巡检，读请求不再和任何 SQL 抢锁。
 
 ## 4. 出现了本地独有数据：同步到 104
 
@@ -161,3 +166,19 @@ EOF
 - **代理没有守护**：进程一旦退出不会自动重启。此前实测本机 `schtasks /create` 被策略拒绝，做不了计划任务兜底。
 - 待负责人决定：第 3 条记忆（`5620540e…`）正文的「记忆体 MCP 运维」一节记录的正是上面的错误做法
   （教人起本地 server），并且含一个数据库口令明文。按原样同步，未做改动。
+
+## 7. 分类与归属（2026-12-22 起）
+
+- `category` 只认标准分类：`project` / `security` / `asset` / `reference` / `protocol` / `change` / `bugfix` / `feature` /
+  `todo` / `ops` / `report` / `daily-summary` / `meeting-minutes`（后加的 `bugfix` / `feature` / `protocol` 是 2026-12-22
+  按负责人要求补的）。没传或不认识的值 → `uncategorized`；`部署`、`运维待办` 这类无歧义的别名
+  自动归并。完整列表、各项含义和别名表看 `list_categories`。**`fact` 不是标准分类**，照旧传会落进 `uncategorized`。
+- 归属不要塞进 category：`namespace` = 项目/租户；`project` / `owner` / `scope` = 属于哪个项目、谁负责、哪一块。
+  `search_text` / `search_memory` / `list_memories` / `bulk_update_memory` 都能按它们过滤。
+- 经代理调用时写操作先 ACK 后转发，服务端返回的 `warnings` 到不了调用方，所以**代理的 ACK 用的是同一套归一规则**，
+  ACK 里的 `category` 是实际落的分类。代理和服务端要一起升级，否则 ACK 回显的分类不准。
+- 存量数据不会被自动重新分类。归并历史分类用 `merge_category`（先 `dry_run=true` 预演）；批量改用 `bulk_update_memory`。
+  两者都是先返回 `job_id`、后台落库，结果用 `get_job_status` 查；每次分类变更记入 `category_audit` 表。
+- 存量：2026-12-22 上线时生产库有 79 个分类。同日把只有一条的 32 个非标准分类按内容归并，并按负责人要求把
+  `bugfix` / `feature` / `protocol` 加为标准分类；还剩 35 个非标准分类 / 371 条（`fact`、`deployment`、`finding` …），
+  映射关系等负责人定，现状看 `list_categories` 的 non_standard。
