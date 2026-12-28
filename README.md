@@ -2,6 +2,13 @@
 
 **Language: English | [中文](README.zh-CN.md)**
 
+> **What this is: external memory for AI-assisted work.** The more you rely on AI, the easier it is to lose
+> track of the process — code and documents can still be recovered from their repositories and archives, but
+> "how was it done, when, and what was done" is easily lost once forgotten. That kind of knowledge is neither
+> written documentation nor code that can be reconstructed, so it needs an external memory system to hold it.
+> agent-memory-rs does exactly that: it turns the conclusions, decisions, changes, troubleshooting steps and
+> follow-ups from AI-assisted sessions into searchable, traceable memories that later sessions can draw on.
+
 A from-scratch Rust rewrite of the agent-memory MCP server, using SQLite plus an
 optional Kùzu knowledge graph as storage backends.
 
